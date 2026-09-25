@@ -25,6 +25,7 @@ class LiveBrowserInteropTest {
 
     @Test
     fun pollingUpgradeAndDirectWebSocket() = GlobalScope.promise {
+        if (!runningInBrowser()) return@promise
         for (transports in listOf(
             listOf(Transport.Polling, Transport.WebSocket),
             listOf(Transport.WebSocket),
@@ -68,6 +69,7 @@ class LiveBrowserInteropTest {
 
     @Test
     fun namespaceAuthBufferAndServerAck() = GlobalScope.promise {
+        if (!runningInBrowser()) return@promise
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val client = socketIoClient(endpoint, scope, ClientOptions(query = mapOf("source" to "browser 🧪")))
         try {
@@ -116,3 +118,5 @@ class LiveBrowserInteropTest {
     private fun value(text: String) = SocketValue.Json(JsonPrimitive(text))
     private fun value(number: Int) = SocketValue.Json(JsonPrimitive(number))
 }
+
+private fun runningInBrowser(): Boolean = js("typeof window !== 'undefined' && typeof document !== 'undefined'")

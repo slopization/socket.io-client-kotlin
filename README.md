@@ -26,10 +26,11 @@ Import `io.socket.kmp.*` and `kotlinx.serialization.json.*` for this example. Ke
 ## Behavior
 
 - Namespace sockets from one client share an Engine.IO connection. The default starts with HTTP long polling and probes a WebSocket upgrade. Either transport can be selected alone.
-- `SocketValue` supports JSON primitives and objects, nested arrays and objects, and binary attachments. Binary input is copied.
+- `SocketValue` supports JSON primitives and objects, nested arrays and objects, and binary attachments. Binary input is copied. Incoming packets allow 10 attachments by default; set `ClientOptions.maxBinaryAttachments` for larger packets.
 - Ordinary emits buffer while disconnected, up to `NamespaceOptions.maxBufferedEvents`. `emitVolatile` drops events when the namespace or transport cannot write. An accepted write does not prove server delivery.
 - Incoming events expose a once-only, connection-bound `ack`. `emitWithAck` has attempt and total timeouts; retries require `maxRetries > 0` and can cause duplicate server effects. ACK calls are serialized in call order, while ordinary emits can proceed independently.
 - Authentication is evaluated for every namespace handshake. If the server enables connection state recovery, the client saves its private session ID and last event offset and reports the outcome in `Connection.recovered`. Recovery is best effort and depends on the server's retention window and adapter.
+- Initial Engine.IO failures use `ClientOptions.reconnection` while `connect()` waits. If `connect()` times out, it stops those initial retries; established connections continue to use the reconnection policy after transport loss.
 - `Socket.state` holds the current state; `onLifecycle` reports transitions. `events(name)` offers a Flow view. Dispose listener subscriptions when they are no longer needed.
 
 This is an initial implementation of the proposed Kotlin surface, not an alias for every Java or JavaScript option. In particular, browser credentials and cross-origin behavior depend on the selected Ktor engine and server configuration. Live Chrome and Android emulator interoperability is covered below; iOS device interoperability has not been run.
@@ -42,6 +43,7 @@ This is an initial implementation of the proposed Kotlin surface, not an alias f
 ```
 
 `wasmJsNodeTest` executes the common tests as WebAssembly in Node; it does not exercise a browser network stack.
+`jsNodeTest` also runs without a live server; the Chrome interoperability tests run under `jsBrowserTest`.
 
 For live JVM and Chrome interoperability tests against Socket.IO 4.8.3:
 

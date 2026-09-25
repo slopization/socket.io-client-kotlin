@@ -93,10 +93,28 @@ class SocketIoCodecTest {
     fun attachmentLimitIsConfigurable() {
         val header = EnginePayload.Text("51-[\"file\",{\"_placeholder\":true,\"num\":0}]")
         assertFailsWith<IllegalArgumentException> { SocketIoCodec.Decoder(maxAttachments = 0) }
+        assertFailsWith<IllegalArgumentException> { ClientOptions(maxBinaryAttachments = 0) }
         assertFailsWith<IllegalArgumentException> { SocketIoCodec.Decoder(maxAttachments = 1).add(
             EnginePayload.Text("52-[\"file\",{\"_placeholder\":true,\"num\":0},{\"_placeholder\":true,\"num\":1}]"),
         ) }
         assertNull(SocketIoCodec.Decoder(maxAttachments = 1).add(header))
+    }
+
+    @Test
+    fun moreThanDefaultAttachmentLimitRoundTripsWhenConfigured() {
+        val attachments = (0..10).map { SocketValue.Binary(byteArrayOf(it.toByte())) }
+        val packet = SocketPacket(
+            PacketType.EVENT,
+            data = SocketValue.Array(listOf(SocketValue.Json(JsonPrimitive("files"))) + attachments),
+        )
+        val frames = SocketIoCodec.encode(packet)
+
+        assertFailsWith<IllegalArgumentException> { SocketIoCodec.Decoder().add(frames.first()) }
+
+        val decoder = SocketIoCodec.Decoder(maxAttachments = attachments.size)
+        assertNull(decoder.add(frames.first()))
+        frames.drop(1).dropLast(1).forEach { assertNull(decoder.add(it)) }
+        assertEquals(packet, decoder.add(frames.last()))
     }
 
     private fun EnginePayload.text(): String = assertIs<EnginePayload.Text>(this).text

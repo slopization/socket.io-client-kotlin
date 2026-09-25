@@ -38,7 +38,16 @@ public data class ClientOptions(
     val query: Map<String, String> = emptyMap(),
     val connectTimeout: Duration = 20.seconds,
     val reconnection: ReconnectionPolicy? = ReconnectionPolicy(),
-)
+    /**
+     * Maximum binary attachments accepted in one Socket.IO packet. The default matches
+     * socket.io-client; set a higher value when interoperating with Java clients that send more.
+     */
+    val maxBinaryAttachments: Int = 10,
+) {
+    init {
+        require(maxBinaryAttachments > 0) { "maxBinaryAttachments must be positive" }
+    }
+}
 
 public data class ReconnectionPolicy(
     val maxAttempts: Int? = null,
