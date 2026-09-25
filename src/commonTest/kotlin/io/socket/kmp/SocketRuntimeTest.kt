@@ -90,6 +90,12 @@ class SocketRuntimeTest {
         assertFalse(initial.await().recovered)
         first.receive("2[\"update\",42,\"offset-7\"]")
         runCurrent()
+        val acknowledgedEvents = mutableListOf<IncomingEvent>()
+        socket.on("needsAck") { acknowledgedEvents += it }
+        first.receive("27[\"needsAck\",\"question\"]")
+        runCurrent()
+        assertEquals(listOf(SocketValue.Json(JsonPrimitive("question"))), acknowledgedEvents.single().args)
+        assertTrue(acknowledgedEvents.single().ack != null)
         first.close()
         runCurrent()
         advanceTimeBy(1)

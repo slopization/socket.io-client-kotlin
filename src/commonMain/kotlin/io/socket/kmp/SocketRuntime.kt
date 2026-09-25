@@ -420,7 +420,9 @@ internal class SocketImpl(
         val data = (packet.data as? SocketValue.Array)?.values ?: return
         val name = data.firstOrNull().asString() ?: return
         var arguments = data.drop(1)
-        if (recoveryPid != null && arguments.isNotEmpty()) {
+        // The recovery adapter appends offsets only to events without ACK IDs.
+        // ACK callbacks cannot be persisted and replayed by the server.
+        if (recoveryPid != null && packet.id == null && arguments.isNotEmpty()) {
             val offset = arguments.last().asString()
             if (offset != null) {
                 recoveryOffset = offset

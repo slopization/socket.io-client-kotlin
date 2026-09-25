@@ -1,6 +1,6 @@
 # Socket.IO client for Kotlin Multiplatform
 
-An early Kotlin-first Socket.IO client for JVM, JavaScript, WasmJs, and iOS. It speaks Socket.IO protocol revision 5 over Engine.IO v4. Construction is inert; `connect()` waits for the namespace handshake.
+An early Kotlin-first Socket.IO client for Android, JVM, JavaScript, WasmJs, and iOS. It speaks Socket.IO protocol revision 5 over Engine.IO v4. Construction is inert; `connect()` waits for the namespace handshake.
 
 ```kotlin
 val client = socketIoClient("https://example.com", scope)
@@ -32,7 +32,7 @@ Import `io.socket.kmp.*` and `kotlinx.serialization.json.*` for this example. Ke
 - Authentication is evaluated for every namespace handshake. If the server enables connection state recovery, the client saves its private session ID and last event offset and reports the outcome in `Connection.recovered`. Recovery is best effort and depends on the server's retention window and adapter.
 - `Socket.state` holds the current state; `onLifecycle` reports transitions. `events(name)` offers a Flow view. Dispose listener subscriptions when they are no longer needed.
 
-This is an initial implementation of the proposed Kotlin surface, not an alias for every Java or JavaScript option. In particular, browser credentials and cross-origin behavior depend on the selected Ktor engine and server configuration. No live browser or iOS device interoperability run has been performed yet.
+This is an initial implementation of the proposed Kotlin surface, not an alias for every Java or JavaScript option. In particular, browser credentials and cross-origin behavior depend on the selected Ktor engine and server configuration. Live Chrome and Android emulator interoperability is covered below; iOS device interoperability has not been run.
 
 ## Build and verification
 
@@ -43,15 +43,27 @@ This is an initial implementation of the proposed Kotlin surface, not an alias f
 
 `wasmJsNodeTest` executes the common tests as WebAssembly in Node; it does not exercise a browser network stack.
 
-For an optional live JVM interoperability test against Socket.IO 4.8.3:
+For live JVM and Chrome interoperability tests against Socket.IO 4.8.3:
 
 ```sh
-cd interop && npm install && npm start
-# In a second terminal, using the port printed by the server:
-SOCKET_IO_TEST_URL=http://127.0.0.1:PORT ./gradlew jvmTest
+cd interop && npm ci && SOCKET_IO_HOST=0.0.0.0 SOCKET_IO_PORT=3000 npm start
+# In a second terminal, from the repository root:
+SOCKET_IO_TEST_URL=http://127.0.0.1:3000 \
+  CHROME_BIN='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' \
+  ./gradlew jvmTest jsBrowserTest
 ```
 
-Run the Gradle command from the repository root. The live tests cover polling with WebSocket upgrade, direct WebSocket, JSON and binary ACKs, namespace multiplexing, encoded query parameters, auth, middleware rejection, and buffered event order. Common tests also include wire fixtures adapted from the Java and JavaScript parser suites and recovery packets replayed before CONNECT.
+Set `CHROME_BIN` to your Chrome executable if it is elsewhere. The browser tests expect the server on port 3000. The live tests cover polling with WebSocket upgrade, direct WebSocket, JSON and binary ACKs, namespace multiplexing, encoded query parameters, auth, middleware rejection, buffered event order, and server-initiated ACKs. Common tests also include wire fixtures adapted from the Java and JavaScript parser suites and recovery packets replayed before CONNECT.
+
+The native Android test app in `android-test-app` uses the same Kotlin client. With the server still running, build and install it on an emulator:
+
+```sh
+./gradlew :android-test-app:assembleDebug
+adb install -r android-test-app/build/outputs/apk/debug/android-test-app-debug.apk
+adb shell am start -n io.socket.kmp.testapp/.MainActivity --ez autorun true
+```
+
+The default endpoint `http://10.0.2.2:3000` reaches the host from the Android emulator. The app shows results for direct WebSocket ACKs, polling upgrade, namespace auth and buffering, and reconnection after a server-forced transport close. See [interop/README.md](interop/README.md) for server controls and a manual browser page.
 
 ## Migrated protocol tests
 
@@ -62,4 +74,4 @@ Run the Gradle command from the repository root. The live tests cover polling wi
 | JavaScript `socket.io-parser/test/parser.js`, `buffer.js`, `arraybuffer.js` | `JsProtocolParityTest`: protocol v5 wire fixtures, nested binary ACKs, invalid payloads and placeholders, and decoder reset |
 | JavaScript `socket.io-client/test/socket.ts`, `connection-state-recovery.ts` | `SocketRuntimeTest` and `ClientProtocolParityTest`: ACK retry, volatile emits, namespace multiplexing, and replay before recovered CONNECT |
 
-Java's three binary-event fixtures without an event name were adapted by prepending `"event"`, which the current JavaScript protocol parser requires. JavaScript-only object behaviors such as `toJSON()`, custom revivers, cyclic objects, Blob, and typed-array variants are outside the `SocketValue` model; their binary byte behavior is covered through `SocketValue.Binary`. Transport-level errors and browser network interoperability are not yet represented by equivalent cross-platform tests.
+Java's three binary-event fixtures without an event name were adapted by prepending `"event"`, which the current JavaScript protocol parser requires. JavaScript-only object behaviors such as `toJSON()`, custom revivers, cyclic objects, Blob, and typed-array variants are outside the `SocketValue` model; their binary byte behavior is covered through `SocketValue.Binary`. Live browser and Android checks complement the common protocol tests; a live iOS device run remains outstanding.

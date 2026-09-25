@@ -3,16 +3,24 @@ import org.jetbrains.kotlin.gradle.ExperimentalWasmDsl
 plugins {
     kotlin("multiplatform") version "2.3.20"
     kotlin("plugin.serialization") version "2.3.20"
+    id("com.android.kotlin.multiplatform.library") version "9.0.1"
+    id("com.android.application") version "9.0.1" apply false
 }
 
 group = "io.socket"
 version = "0.1.0-SNAPSHOT"
 
 repositories {
+    google()
     mavenCentral()
 }
 
 kotlin {
+    androidLibrary {
+        namespace = "io.socket.kmp"
+        compileSdk = 36
+        minSdk = 24
+    }
     jvm()
     js(IR) {
         browser()
