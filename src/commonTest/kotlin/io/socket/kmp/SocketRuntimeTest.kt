@@ -21,6 +21,47 @@ import kotlin.time.Duration.Companion.milliseconds
 @OptIn(ExperimentalCoroutinesApi::class)
 class SocketRuntimeTest {
     @Test
+    fun outgoingCatchAllObservesWrittenEventsButNotDroppedVolatileOrAckReplies() = runTest {
+        val engine = FakeEngine()
+        val client = SocketIoClientImpl("https://example.test", backgroundScope, ClientOptions(), null) { _, _ -> engine }
+        val socket = client.socket()
+        val observed = mutableListOf<OutgoingEvent>()
+        val subscription = socket.onAnyOutgoing { observed += it }
+
+        assertEquals(EmitResult.BufferedUntilConnected, socket.emit("queued", listOf(text("one"))))
+        assertTrue(observed.isEmpty())
+        val connecting = async { socket.connect() }
+        runCurrent()
+        assertEquals("0{}", engine.nextText())
+        engine.receive("0{\"sid\":\"id\"}")
+        runCurrent()
+        connecting.await()
+        assertEquals("2[\"queued\",\"one\"]", engine.nextText())
+        assertEquals(listOf(OutgoingEvent("queued", listOf(text("one")))), observed)
+
+        engine.reportWritable(false)
+        assertEquals(VolatileResult.Dropped, socket.emitVolatile("dropped"))
+        assertEquals(1, observed.size)
+        engine.reportWritable(true)
+        assertEquals(VolatileResult.AcceptedForWrite, socket.emitVolatile("sent"))
+        assertEquals("2[\"sent\"]", engine.nextText())
+
+        var incomingAck: IncomingAck? = null
+        socket.on("question") { incomingAck = it.ack }
+        engine.receive("27[\"question\"]")
+        runCurrent()
+        assertEquals(AckReplyResult.AcceptedForWrite, incomingAck!!.reply())
+        assertEquals("37[]", engine.nextText())
+        assertEquals(listOf("queued", "sent"), observed.map { it.name })
+
+        subscription.dispose()
+        socket.emit("after")
+        assertEquals("2[\"after\"]", engine.nextText())
+        assertEquals(listOf("queued", "sent"), observed.map { it.name })
+        client.close()
+    }
+
+    @Test
     fun initialEngineFailureReconnectsBeforeCompletingConnect() = runTest {
         val engine = FakeEngine()
         var openAttempts = 0
@@ -238,6 +279,8 @@ class SocketRuntimeTest {
         runCurrent()
         connecting.await()
 
+        val outgoing = mutableListOf<OutgoingEvent>()
+        socket.onAnyOutgoing { outgoing += it }
         val reply = async {
             socket.emitWithAck(
                 "ask",
@@ -253,6 +296,7 @@ class SocketRuntimeTest {
         engine.receive("31[\"ok\"]")
         runCurrent()
         assertEquals(listOf(text("ok")), reply.await())
+        assertEquals(listOf(OutgoingEvent("ask", emptyList()), OutgoingEvent("ask", emptyList())), outgoing)
         client.close()
     }
 

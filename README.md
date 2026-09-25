@@ -26,12 +26,15 @@ Import `io.socket.kmp.*` and `kotlinx.serialization.json.*` for this example. Ke
 ## Behavior
 
 - Namespace sockets from one client share an Engine.IO connection. The default starts with HTTP long polling and probes a WebSocket upgrade. Either transport can be selected alone.
+- Set `ClientOptions.rememberUpgrade = true` to try WebSocket first on the next connection after a successful WebSocket connection or upgrade. A failed WebSocket attempt falls back to the remaining configured transports. The remembered result belongs to that client.
 - `SocketValue` supports JSON primitives and objects, nested arrays and objects, and binary attachments. Binary input is copied. Incoming packets allow 10 attachments by default; set `ClientOptions.maxBinaryAttachments` for larger packets.
 - Ordinary emits buffer while disconnected, up to `NamespaceOptions.maxBufferedEvents`. `emitVolatile` drops events when the namespace or transport cannot write. An accepted write does not prove server delivery.
 - Incoming events expose a once-only, connection-bound `ack`. `emitWithAck` has attempt and total timeouts; retries require `maxRetries > 0` and can cause duplicate server effects. ACK calls are serialized in call order, while ordinary emits can proceed independently.
 - Authentication is evaluated for every namespace handshake. If the server enables connection state recovery, the client saves its private session ID and last event offset and reports the outcome in `Connection.recovered`. Recovery is best effort and depends on the server's retention window and adapter.
 - Initial Engine.IO failures use `ClientOptions.reconnection` while `connect()` waits. If `connect()` times out, it stops those initial retries; established connections continue to use the reconnection policy after transport loss.
 - `Socket.state` holds the current state; `onLifecycle` reports transitions. `events(name)` offers a Flow view. Dispose listener subscriptions when they are no longer needed.
+- `onAnyOutgoing` observes events when they are handed to the transport, including buffered sends on reconnect and ACK retries. Dropped volatile events and ACK replies are excluded. Dispose its subscription when finished.
+- Set `ClientOptions.parser` to a `SocketIoParser` for a custom Socket.IO packet format. `encode` returns Engine.IO message bodies in write order; `createDecoder` provides connection-scoped state and receives the configured binary attachment limit. Decoders are reset when their connection ends. A parser shared across clients or sockets must support concurrent `encode` calls.
 
 This is an initial implementation of the proposed Kotlin surface, not an alias for every Java or JavaScript option. In particular, browser credentials and cross-origin behavior depend on the selected Ktor engine and server configuration. Live Chrome and Android emulator interoperability is covered below; iOS device interoperability has not been run.
 
@@ -65,7 +68,7 @@ adb install -r android-test-app/build/outputs/apk/debug/android-test-app-debug.a
 adb shell am start -n io.socket.kmp.testapp/.MainActivity --ez autorun true
 ```
 
-The default endpoint `http://10.0.2.2:3000` reaches the host from the Android emulator. The app shows results for direct WebSocket ACKs, polling upgrade, namespace auth and buffering, and reconnection after a server-forced transport close. See [interop/README.md](interop/README.md) for server controls and a manual browser page.
+The default endpoint `http://10.0.2.2:3000` reaches the host from the Android emulator. The app runs six live scenarios: direct WebSocket ACKs, polling upgrade, namespace auth and buffering, reconnection after a server-forced transport close, outgoing listeners with a custom parser, and remembered WebSocket upgrade with a polling-first retry after transport loss. See [interop/README.md](interop/README.md) for server controls and a manual browser page.
 
 ## Migrated protocol tests
 

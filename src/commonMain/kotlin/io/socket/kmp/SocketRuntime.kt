@@ -66,16 +66,21 @@ internal class SocketIoClientImpl(
             engineGeneration++
             val generation = engineGeneration
             reader = scope.launch {
-                val decoder = SocketIoCodec.Decoder(maxAttachments = options.maxBinaryAttachments)
+                var decoder: SocketIoPacketDecoder? = null
                 try {
+                    val activeDecoder = options.parser.createDecoder(options.maxBinaryAttachments)
+                    decoder = activeDecoder
                     connected.incoming.collect { payload ->
-                        decoder.add(payload)?.let { packet -> sockets.value[packet.namespace]?.receive(packet, generation) }
+                        activeDecoder.add(payload.toPublic())?.toInternal()?.let { packet ->
+                            sockets.value[packet.namespace]?.receive(packet, generation)
+                        }
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Throwable) {
                     // A failed transport is reflected through the socket state below.
                 } finally {
+                    runCatching { decoder?.reset() }
                     transportEnded(connected)
                 }
             }
@@ -83,7 +88,8 @@ internal class SocketIoClientImpl(
     }
 
     internal suspend fun send(packet: SocketPacket) {
-        val payloads = SocketIoCodec.encode(packet)
+        val payloads = options.parser.encode(packet.toPublic()).map(SocketIoPayload::toInternal)
+        require(payloads.isNotEmpty()) { "Socket.IO parser returned no payloads" }
         writeMutex.withLock {
             val current = engine ?: throw EngineWriteException()
             try {
@@ -200,6 +206,7 @@ internal class SocketImpl(
     private val mutableState = MutableStateFlow<SocketState>(SocketState.Disconnected)
     override val state: StateFlow<SocketState> = mutableState.asStateFlow()
     private val listeners = MutableStateFlow<List<EventListener>>(emptyList())
+    private val outgoingListeners = MutableStateFlow<List<(OutgoingEvent) -> Unit>>(emptyList())
     private val lifecycleListeners = MutableStateFlow<List<(LifecycleEvent) -> Unit>>(emptyList())
     private val lock = Mutex()
     private val ackOrder = Mutex()
@@ -314,6 +321,11 @@ internal class SocketImpl(
         return object : Subscription { override fun dispose() { listeners.update { it - entry } } }
     }
 
+    override fun onAnyOutgoing(listener: (OutgoingEvent) -> Unit): Subscription {
+        outgoingListeners.update { it + listener }
+        return object : Subscription { override fun dispose() { outgoingListeners.update { it - listener } } }
+    }
+
     override fun onLifecycle(listener: (LifecycleEvent) -> Unit): Subscription {
         lifecycleListeners.update { it + listener }
         return object : Subscription { override fun dispose() { lifecycleListeners.update { it - listener } } }
@@ -333,7 +345,9 @@ internal class SocketImpl(
     override suspend fun emitVolatile(name: String, args: List<SocketValue>): VolatileResult {
         validateEventName(name)
         if (mutableState.value !is SocketState.Connected || !client.writable) return VolatileResult.Dropped
-        client.send(SocketPacket(PacketType.EVENT, namespace, data = eventData(name, args)))
+        val packet = SocketPacket(PacketType.EVENT, namespace, data = eventData(name, args))
+        notifyOutgoing(packet)
+        client.send(packet)
         return VolatileResult.AcceptedForWrite
     }
 
@@ -383,6 +397,7 @@ internal class SocketImpl(
     ): EmitResult = lock.withLock {
         if (mutableState.value is SocketState.Connected && client.available && !drainingIncoming) {
             try {
+                notifyOutgoing(packet)
                 client.send(packet)
                 written?.complete(Unit)
                 return@withLock EmitResult.AcceptedForWrite
@@ -533,6 +548,7 @@ internal class SocketImpl(
         while (mutableState.value is SocketState.Connected && outgoing.isNotEmpty()) {
             val outgoingPacket = outgoing.removeFirst()
             try {
+                notifyOutgoing(outgoingPacket.packet)
                 client.send(outgoingPacket.packet)
                 outgoingPacket.written?.complete(Unit)
             } catch (error: Throwable) {
@@ -540,6 +556,14 @@ internal class SocketImpl(
                 throw error
             }
         }
+    }
+
+    private fun notifyOutgoing(packet: SocketPacket) {
+        if (packet.type != PacketType.EVENT && packet.type != PacketType.BINARY_EVENT) return
+        val data = (packet.data as? SocketValue.Array)?.values ?: return
+        val name = data.firstOrNull().asString() ?: return
+        val event = OutgoingEvent(name, data.drop(1))
+        outgoingListeners.value.forEach { runCatching { it(event) } }
     }
 
     /** Must be called while holding [lock]. */

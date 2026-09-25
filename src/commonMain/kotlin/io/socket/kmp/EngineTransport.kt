@@ -29,6 +29,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -52,10 +53,17 @@ internal interface EngineConnection {
 
 /** The supplied client must have Ktor's WebSockets plugin installed. */
 internal class EngineConnector(private val httpClient: HttpClient) {
+    private val previousWebSocketSucceeded = MutableStateFlow(false)
+
     suspend fun connect(endpoint: String, options: ClientOptions): EngineConnection {
         require(options.transports.isNotEmpty()) { "At least one Engine.IO transport is required" }
         var lastFailure: Throwable? = null
-        for (transport in options.transports) {
+        val transports = if (options.rememberUpgrade && previousWebSocketSucceeded.value &&
+            Transport.WebSocket in options.transports
+        ) {
+            listOf(Transport.WebSocket) + options.transports.filterNot { it == Transport.WebSocket }
+        } else options.transports
+        for (transport in transports) {
             try {
                 val connected = withTimeoutOrNull(options.connectTimeout.inWholeMilliseconds) {
                     when (transport) {
@@ -70,6 +78,7 @@ internal class EngineConnector(private val httpClient: HttpClient) {
             } catch (failure: Throwable) {
                 lastFailure = failure
             }
+            if (transport == Transport.WebSocket) previousWebSocketSucceeded.value = false
         }
         throw lastFailure ?: IllegalStateException("No Engine.IO transport available")
     }
@@ -78,7 +87,11 @@ internal class EngineConnector(private val httpClient: HttpClient) {
         val session = httpClient.webSocketSession(engineUrl(endpoint, options, Transport.WebSocket))
         try {
             val open = readOpenFrame(session.incoming.receive())
-            return EngineSession(httpClient, endpoint, options, open, session).also { it.startWebSocket() }
+            return EngineSession(httpClient, endpoint, options, open, session, ::webSocketSucceeded, ::webSocketFailed)
+                .also {
+                    webSocketSucceeded()
+                    it.startWebSocket()
+                }
         } catch (failure: Throwable) {
             session.close()
             throw failure
@@ -90,7 +103,8 @@ internal class EngineConnector(private val httpClient: HttpClient) {
         require(response.status.value in 200..299) { "Engine.IO polling handshake HTTP ${response.status.value}" }
         val packets = response.bodyAsText().split(ENGINE_PACKET_SEPARATOR)
         val open = readOpenPacket(packets.first())
-        return EngineSession(httpClient, endpoint, options, open, null).also { session ->
+        previousWebSocketSucceeded.value = false
+        return EngineSession(httpClient, endpoint, options, open, null, ::webSocketSucceeded, ::webSocketFailed).also { session ->
             for (packet in packets.drop(1)) session.acceptPollingPacket(packet)
             session.startPolling()
             if (options.upgrade && options.transports.contains(Transport.WebSocket) &&
@@ -99,6 +113,14 @@ internal class EngineConnector(private val httpClient: HttpClient) {
                 session.startUpgrade()
             }
         }
+    }
+
+    private fun webSocketSucceeded() {
+        previousWebSocketSucceeded.value = true
+    }
+
+    private fun webSocketFailed() {
+        previousWebSocketSucceeded.value = false
     }
 }
 
@@ -154,6 +176,8 @@ private class EngineSession(
     private val options: ClientOptions,
     private val open: EngineOpen,
     initialWebSocket: DefaultClientWebSocketSession?,
+    private val onWebSocketSucceeded: () -> Unit,
+    private val onWebSocketFailed: () -> Unit,
 ) : EngineConnection {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val messages = Channel<EnginePayload>(Channel.BUFFERED)
@@ -238,6 +262,7 @@ private class EngineSession(
                         if (closed) return@withLock
                         candidate.send(Frame.Text("5"))
                         websocket = candidate
+                        onWebSocketSucceeded()
                         probe = null
                         upgrading = false
                         upgradeBarrier = null
@@ -389,6 +414,7 @@ private class EngineSession(
         closeMutex.withLock {
             if (closed) return
             closed = true
+            if (cause != null && websocket != null) onWebSocketFailed()
             upgradeBarrier?.complete(Unit)
             messages.close(cause)
             try {

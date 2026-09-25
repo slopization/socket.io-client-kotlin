@@ -43,6 +43,10 @@ public data class ClientOptions(
      * socket.io-client; set a higher value when interoperating with Java clients that send more.
      */
     val maxBinaryAttachments: Int = 10,
+    /** Try WebSocket first after a previous WebSocket connection or upgrade succeeded. */
+    val rememberUpgrade: Boolean = false,
+    /** Socket.IO packet codec. A new decoder is created for each Engine.IO connection. */
+    val parser: SocketIoParser = DefaultSocketIoParser,
 ) {
     init {
         require(maxBinaryAttachments > 0) { "maxBinaryAttachments must be positive" }
@@ -105,6 +109,12 @@ public data class IncomingEvent(
     val ack: IncomingAck?,
 )
 
+/** An outgoing event when it is handed to the transport, including buffered sends and retries. */
+public data class OutgoingEvent(
+    val name: String,
+    val args: List<SocketValue>,
+)
+
 public interface IncomingAck {
     public suspend fun reply(args: List<SocketValue> = emptyList()): AckReplyResult
 }
@@ -125,6 +135,7 @@ public interface Socket {
     public suspend fun disconnect()
     public fun on(name: String, listener: (IncomingEvent) -> Unit): Subscription
     public fun onAny(listener: (IncomingEvent) -> Unit): Subscription
+    public fun onAnyOutgoing(listener: (OutgoingEvent) -> Unit): Subscription
     public fun onLifecycle(listener: (LifecycleEvent) -> Unit): Subscription
     public fun events(name: String, bufferCapacity: Int = 64): Flow<IncomingEvent>
     public suspend fun emit(name: String, args: List<SocketValue> = emptyList()): EmitResult

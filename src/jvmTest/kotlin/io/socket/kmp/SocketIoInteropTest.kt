@@ -12,6 +12,42 @@ import kotlin.test.assertIs
 /** Run against interop/server.cjs by setting SOCKET_IO_TEST_URL. */
 class SocketIoInteropTest {
     @Test
+    fun rememberUpgradeStartsNextConnectionWithWebSocket() = runBlocking {
+        val endpoint = System.getenv("SOCKET_IO_TEST_URL") ?: return@runBlocking
+        val client = socketIoClient(endpoint, this, ClientOptions(rememberUpgrade = true))
+        try {
+            val socket = client.socket()
+            withTimeout(20_000) { socket.connect() }
+            val initialHistory = socket.emitWithAck("transportHistory").single() as SocketValue.Array
+            assertEquals(SocketValue.Json(JsonPrimitive("polling")), initialHistory.values.first())
+            withTimeout(10_000) {
+                while (socket.emitWithAck("transport").single() != SocketValue.Json(JsonPrimitive("websocket"))) {
+                    delay(100)
+                }
+            }
+
+            socket.disconnect()
+            val second = withTimeout(20_000) { socket.connect() }
+            val nextHistory = socket.emitWithAck("transportHistory").single() as SocketValue.Array
+            assertEquals(listOf(SocketValue.Json(JsonPrimitive("websocket"))), nextHistory.values)
+
+            socket.emitWithAck("forceDisconnect")
+            withTimeout(20_000) {
+                while ((socket.state.value as? SocketState.Connected)?.connection?.generation == second.generation) {
+                    delay(50)
+                }
+                while ((socket.state.value as? SocketState.Connected)?.connection?.generation != second.generation + 1) {
+                    delay(50)
+                }
+            }
+            val afterFailure = socket.emitWithAck("transportHistory").single() as SocketValue.Array
+            assertEquals(SocketValue.Json(JsonPrimitive("polling")), afterFailure.values.first())
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
     fun pollingAndWebSocketAgainstJavaScriptServer() = runBlocking {
         val endpoint = System.getenv("SOCKET_IO_TEST_URL") ?: return@runBlocking
         for (transport in listOf(Transport.Polling, Transport.WebSocket)) {
