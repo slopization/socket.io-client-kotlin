@@ -255,7 +255,8 @@ class MainActivity : Activity() {
         }
         parity.on("replySeen") { incomingAck.complete(it.args) }
         parity.emit("requestServerAck")
-        check(withTimeout(TEST_TIMEOUT_MS) { incomingAck.await() } == listOf(json("android-answer"))) {
+        // The server enables connection state recovery, which appends an offset argument.
+        check(withTimeout(TEST_TIMEOUT_MS) { incomingAck.await() }.firstOrNull() == json("android-answer")) {
             "Incoming server ACK reply did not round-trip"
         }
 

@@ -1,30 +1,44 @@
 package io.socket.kmp
 
 import io.ktor.client.HttpClient
+import io.ktor.client.plugins.cookies.HttpCookies
 import io.ktor.client.plugins.websocket.WebSockets
+import io.ktor.http.Url
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
-import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonPrimitive
+import kotlin.concurrent.Volatile
 import kotlin.math.min
 import kotlin.random.Random
 
 private class EngineWriteException(cause: Throwable? = null) :
     SocketIoException("Engine.IO transport write failed", cause)
+
+private class ClientClosedException(cause: Throwable? = null) :
+    SocketIoException("Socket.IO client is closed", cause)
 
 internal class SocketIoClientImpl(
     private val endpoint: String,
@@ -33,18 +47,39 @@ internal class SocketIoClientImpl(
     suppliedClient: HttpClient?,
     private val connectorOverride: (suspend (String, ClientOptions) -> EngineConnection)? = null,
 ) : SocketIoClient {
+    init {
+        val path = Url(endpoint).encodedPath
+        require(path.isEmpty() || path == "/") {
+            "The endpoint path '$path' would be ignored: pass the namespace to socket() " +
+                "or set ClientOptions.enginePath"
+        }
+    }
+
     private val ownsHttpClient = suppliedClient == null
-    private val httpClient = suppliedClient ?: HttpClient { install(WebSockets) }
+
+    // Cookies keep load-balancer sticky sessions working across polling requests.
+    private val httpClient = suppliedClient ?: HttpClient {
+        install(WebSockets)
+        install(HttpCookies)
+    }
     private val connector = EngineConnector(httpClient)
     private val sockets = MutableStateFlow<Map<String, SocketImpl>>(emptyMap())
     private val openMutex = Mutex()
-    private val writeMutex = Mutex()
-    private var engine: EngineConnection? = null
+    @Volatile private var engine: EngineConnection? = null
     private var reader: Job? = null
     private var reconnectJob: Job? = null
-    private var closed = false
-    internal var engineGeneration: Long = 0
+
+    /** Guarded by [openMutex]; true from scheduling a reconnect loop until it settles. */
+    private var reconnectRunning = false
+
+    /** An Engine.IO connection attempt in progress, cancelled by [close]. */
+    @Volatile private var opening: Job? = null
+    @Volatile private var closed = false
+
+    @Volatile internal var engineGeneration: Long = 0
         private set
+
+    internal val isClosed: Boolean get() = closed
 
     override fun socket(namespace: String, options: NamespaceOptions): Socket {
         require(namespace.startsWith('/')) { "Namespace must start with '/'" }
@@ -59,9 +94,29 @@ internal class SocketIoClientImpl(
 
     internal suspend fun ensureEngine() {
         openMutex.withLock {
-            check(!closed) { "Socket.IO client is closed" }
+            if (closed) throw ClientClosedException()
             if (engine != null) return
-            val connected = connectorOverride?.invoke(endpoint, options) ?: connector.connect(endpoint, options)
+            val connected = try {
+                coroutineScope {
+                    val attempt = async {
+                        connectorOverride?.invoke(endpoint, options) ?: connector.connect(endpoint, options)
+                    }
+                    opening = attempt
+                    try {
+                        attempt.await()
+                    } finally {
+                        opening = null
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                // The caller is still active, so close() cancelled the attempt.
+                currentCoroutineContext().ensureActive()
+                throw ClientClosedException(cancelled)
+            }
+            if (closed) {
+                runCatching { connected.close() }
+                throw ClientClosedException()
+            }
             engine = connected
             engineGeneration++
             val generation = engineGeneration
@@ -90,16 +145,15 @@ internal class SocketIoClientImpl(
     internal suspend fun send(packet: SocketPacket) {
         val payloads = options.parser.encode(packet.toPublic()).map(SocketIoPayload::toInternal)
         require(payloads.isNotEmpty()) { "Socket.IO parser returned no payloads" }
-        writeMutex.withLock {
-            val current = engine ?: throw EngineWriteException()
-            try {
-                for (payload in payloads) current.send(payload)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Throwable) {
-                closeAfterWriteFailure(current)
-                throw EngineWriteException(error)
-            }
+        val current = engine ?: throw EngineWriteException()
+        try {
+            // The engine keeps one packet's payloads together and batches concurrent writes.
+            current.sendAll(payloads)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            closeAfterWriteFailure(current)
+            throw EngineWriteException(error)
         }
     }
 
@@ -131,49 +185,85 @@ internal class SocketIoClientImpl(
         runCatching { ended.close() }
         if (closed) return
         sockets.value.values.forEach { it.transportEnded() }
+        startReconnect()
+    }
+
+    /** Starts the reconnect loop unless one is already running; the loop settles under [openMutex]. */
+    internal suspend fun startReconnect() {
         val policy = options.reconnection ?: return
-        if (sockets.value.values.none { it.wantsConnection }) return
-        if (reconnectJob?.isActive == true) return
-        reconnectJob = scope.launch { reconnect(policy) }
+        openMutex.withLock {
+            if (closed || reconnectRunning || sockets.value.values.none { it.wantsConnection }) return
+            reconnectRunning = true
+            reconnectJob = scope.launch { reconnect(policy) }
+        }
+    }
+
+    /**
+     * Ends the loop when there is nothing left to reconnect. Decided under [openMutex] so a
+     * transport that ends right after this check starts a new loop instead of being missed.
+     */
+    private suspend fun settleReconnect(): Boolean = openMutex.withLock {
+        val settled = closed || engine != null || sockets.value.values.none { it.wantsConnection }
+        if (settled) reconnectRunning = false
+        settled
     }
 
     private suspend fun reconnect(policy: ReconnectionPolicy) {
-        var attempt = 0
-        var waitMs = policy.initialDelay.inWholeMilliseconds.coerceAtLeast(0)
-        while (!closed && sockets.value.values.any { it.wantsConnection }) {
-            attempt++
-            if (policy.maxAttempts != null && attempt > policy.maxAttempts) {
-                val error = SocketIoException("Reconnection exhausted after ${policy.maxAttempts} attempts")
-                sockets.value.values.forEach { it.reconnectFailed(error) }
-                return
+        val self = currentCoroutineContext()[Job]
+        try {
+            val initialMs = policy.initialDelay.inWholeMilliseconds.coerceAtLeast(0)
+            var attempt = 0
+            var waitMs = initialMs
+            while (true) {
+                if (settleReconnect()) return
+                attempt++
+                if (policy.maxAttempts != null && attempt > policy.maxAttempts) {
+                    openMutex.withLock { reconnectRunning = false }
+                    val error = SocketIoException("Reconnection exhausted after ${policy.maxAttempts} attempts")
+                    sockets.value.values.forEach { it.reconnectFailed(error) }
+                    return
+                }
+                val spread = (waitMs * policy.jitter.coerceIn(0.0, 1.0)).toLong()
+                delay((waitMs + Random.nextLong(-spread, spread + 1)).coerceAtLeast(0))
+                if (closed || sockets.value.values.none { it.wantsConnection }) continue
+                // Reported when the attempt starts, after the backoff delay, as in socket.io-client.
+                sockets.value.values.forEach { it.reconnecting(attempt) }
+                try {
+                    ensureEngine()
+                    for (socket in sockets.value.values.filter { it.wantsConnection }) {
+                        try {
+                            socket.sendConnectOrFail()
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: EngineWriteException) {
+                            throw failure
+                        } catch (_: Throwable) {
+                            // Only that namespace failed; the others still need their CONNECT.
+                        }
+                    }
+                    // The loop settles on its next check unless the new transport already ended.
+                    attempt = 0
+                    waitMs = initialMs
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Throwable) {
+                    waitMs = min((waitMs * 2).coerceAtLeast(1), policy.maxDelay.inWholeMilliseconds.coerceAtLeast(1))
+                }
             }
-            sockets.value.values.forEach { it.reconnecting(attempt) }
-            val spread = (waitMs * policy.jitter.coerceIn(0.0, 1.0)).toLong()
-            delay((waitMs + Random.nextLong(-spread, spread + 1)).coerceAtLeast(0))
-            if (closed || sockets.value.values.none { it.wantsConnection }) return
-            try {
-                ensureEngine()
-                sockets.value.values.filter { it.wantsConnection }.forEach { it.sendConnect() }
-                return
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Throwable) {
-                waitMs = min((waitMs * 2).coerceAtLeast(1), policy.maxDelay.inWholeMilliseconds.coerceAtLeast(1))
+        } finally {
+            withContext(NonCancellable) {
+                openMutex.withLock { if (reconnectJob === self) reconnectRunning = false }
             }
         }
     }
 
-    internal fun reconnectAfterOpenFailure() {
-        val policy = options.reconnection ?: return
-        if (reconnectJob?.isActive == true) return
-        reconnectJob = scope.launch { reconnect(policy) }
-    }
-
     override suspend fun close() {
+        if (closed) return
+        closed = true
+        // Cancel before taking openMutex: a connection attempt holds it for up to connectTimeout.
+        opening?.cancel()
+        reconnectJob?.cancel()
         openMutex.withLock {
-            if (closed) return
-            closed = true
-            reconnectJob?.cancel()
             sockets.value.values.forEach { it.close() }
             val current = engine
             engine = null
@@ -181,6 +271,10 @@ internal class SocketIoClientImpl(
             current?.close()
             if (ownsHttpClient) httpClient.close()
         }
+    }
+
+    internal fun reportListenerError(error: Throwable) {
+        runCatching { options.onListenerError?.invoke(error) }
     }
 }
 
@@ -208,14 +302,21 @@ internal class SocketImpl(
     private val listeners = MutableStateFlow<List<EventListener>>(emptyList())
     private val outgoingListeners = MutableStateFlow<List<(OutgoingEvent) -> Unit>>(emptyList())
     private val lifecycleListeners = MutableStateFlow<List<(LifecycleEvent) -> Unit>>(emptyList())
+
+    /** Guards socket state. Never held across a network write or user code. */
     private val lock = Mutex()
+
+    /** Orders this namespace's writes. Incoming packets never wait for it. */
+    private val sendOrder = Mutex()
+
+    /** Orders ACK emits that may be retried, as socket.io-client's retry queue does. */
     private val ackOrder = Mutex()
     private val outgoing = ArrayDeque<OutgoingPacket>()
     private val incomingBeforeConnect = ArrayDeque<Pair<SocketPacket, Long>>()
     private val ackWaiters = mutableMapOf<Int, AckWaiter>()
     private var nextAckId = 0
     private var pendingConnect: CompletableDeferred<Connection>? = null
-    private var desired = false
+    @Volatile private var desired = false
     private var sentConnectGeneration = -1L
     private var connectionGeneration = 0L
     private var recoveryPid: String? = null
@@ -236,56 +337,89 @@ internal class SocketImpl(
             if (mutableState.value !is SocketState.Reconnecting) mutableState.value = SocketState.Connecting
             current
         }
-        try {
+        val engineReady = try {
             client.ensureEngine()
-            sendConnect()
+            true
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {
-            if (client.options.reconnection == null) {
-                lock.withLock {
-                    if (pendingConnect === pending && !pending.isCompleted) {
-                        desired = false
-                        mutableState.value = SocketState.Failed(error)
-                        pending.completeExceptionally(error)
-                    }
-                }
-                notifyLifecycle(LifecycleEvent.ConnectFailed(error))
+            if (client.isClosed || client.options.reconnection == null) {
+                failPendingConnect(pending, error)
             } else {
-                client.reconnectAfterOpenFailure()
+                client.startReconnect()
+            }
+            false
+        }
+        if (engineReady) {
+            try {
+                sendConnectOrFail()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                // A failed auth callback already failed this namespace; a failed write ends the
+                // transport, whose handling reconnects or fails the pending connect.
             }
         }
         return try {
             withTimeout(client.options.connectTimeout.inWholeMilliseconds.coerceAtLeast(1)) { pending.await() }
-        } catch (error: kotlinx.coroutines.TimeoutCancellationException) {
-            lock.withLock {
-                if (pendingConnect === pending && !pending.isCompleted) {
-                    desired = false
-                    sentConnectGeneration = -1
-                    mutableState.value = SocketState.Failed(error)
-                    pending.completeExceptionally(error)
-                }
-            }
-            notifyLifecycle(LifecycleEvent.ConnectFailed(error))
-            client.releaseEngineIfIdle()
+        } catch (error: TimeoutCancellationException) {
+            if (failPendingConnect(pending, error)) client.releaseEngineIfIdle()
             throw error
         }
     }
 
-    internal suspend fun sendConnect() {
-        lock.withLock {
-            if (!desired || sentConnectGeneration == client.engineGeneration) return
-            val auth = options.auth?.invoke()?.mapValues { SocketValue.Json(it.value) } ?: emptyMap()
-            val data = auth.toMutableMap<String, SocketValue>()
-            recoveryPid?.let { pid ->
+    /** Returns whether [pending] was still the current attempt and has now failed. */
+    private suspend fun failPendingConnect(pending: CompletableDeferred<Connection>, error: Throwable): Boolean {
+        val failed = lock.withLock {
+            if (pendingConnect !== pending || pending.isCompleted) return@withLock false
+            desired = false
+            sentConnectGeneration = -1
+            mutableState.value = SocketState.Failed(error)
+            pending.completeExceptionally(error)
+            true
+        }
+        if (failed) notifyLifecycle(LifecycleEvent.ConnectFailed(error))
+        return failed
+    }
+
+    /**
+     * Sends CONNECT for the current transport. A failing auth callback fails this namespace;
+     * a transport write failure is rethrown as [EngineWriteException].
+     */
+    internal suspend fun sendConnectOrFail() {
+        try {
+            sendConnect()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: EngineWriteException) {
+            throw error
+        } catch (error: Throwable) {
+            failNamespace(SocketIoException("Namespace connect failed for $namespace", error))
+            throw error
+        }
+    }
+
+    private suspend fun sendConnect() {
+        val generation = client.engineGeneration
+        if (lock.withLock { !desired || sentConnectGeneration == generation }) return
+        // Auth runs without socket locks so it may use this socket.
+        val auth = options.auth?.invoke()
+        sendOrder.withLock {
+            val packet = lock.withLock {
+                if (!desired || sentConnectGeneration == generation || generation != client.engineGeneration) return
+                val data = mutableMapOf<String, SocketValue>()
+                val pid = recoveryPid
                 val offset = recoveryOffset
-                if (offset != null) {
+                if (pid != null && offset != null) {
                     data["pid"] = SocketValue.Json(JsonPrimitive(pid))
                     data["offset"] = SocketValue.Json(JsonPrimitive(offset))
                 }
+                // Auth fields take precedence, as in socket.io-client.
+                auth?.forEach { (key, value) -> data[key] = SocketValue.Json(value) }
+                SocketPacket(PacketType.CONNECT, namespace, data = SocketValue.Object(data))
             }
-            client.send(SocketPacket(PacketType.CONNECT, namespace, data = SocketValue.Object(data)))
-            sentConnectGeneration = client.engineGeneration
+            client.send(packet)
+            lock.withLock { sentConnectGeneration = generation }
         }
     }
 
@@ -331,11 +465,17 @@ internal class SocketImpl(
         return object : Subscription { override fun dispose() { lifecycleListeners.update { it - listener } } }
     }
 
-    override fun events(name: String, bufferCapacity: Int) = callbackFlow {
-        require(bufferCapacity >= 0) { "bufferCapacity must not be negative" }
-        val subscription = on(name) { trySend(it) }
-        awaitClose { subscription.dispose() }
-    }.buffer(bufferCapacity)
+    override fun events(name: String, bufferCapacity: Int): Flow<IncomingEvent> {
+        require(bufferCapacity > 0) { "bufferCapacity must be positive" }
+        return callbackFlow {
+            val subscription = on(name) { event ->
+                if (trySend(event).isFailure) {
+                    close(SocketIoException("events(\"$name\") buffer of $bufferCapacity overflowed"))
+                }
+            }
+            awaitClose { subscription.dispose() }
+        }.buffer(bufferCapacity)
+    }
 
     override suspend fun emit(name: String, args: List<SocketValue>): EmitResult {
         validateEventName(name)
@@ -347,71 +487,96 @@ internal class SocketImpl(
         if (mutableState.value !is SocketState.Connected || !client.writable) return VolatileResult.Dropped
         val packet = SocketPacket(PacketType.EVENT, namespace, data = eventData(name, args))
         notifyOutgoing(packet)
-        client.send(packet)
-        return VolatileResult.AcceptedForWrite
+        return try {
+            client.send(packet)
+            VolatileResult.AcceptedForWrite
+        } catch (_: EngineWriteException) {
+            VolatileResult.Dropped
+        }
     }
 
     override suspend fun emitWithAck(name: String, args: List<SocketValue>, options: AckOptions): List<SocketValue> {
         validateEventName(name)
-        require(options.maxRetries >= 0)
-        require(options.attemptTimeout.isPositive() && options.totalTimeout.isPositive())
+        require(options.maxRetries >= 0) { "maxRetries must not be negative" }
+        require(options.attemptTimeout.isPositive() && options.totalTimeout.isPositive()) { "Timeouts must be positive" }
         return withTimeout(options.totalTimeout.inWholeMilliseconds.coerceAtLeast(1)) {
-            ackOrder.withLock {
-                var lastError: Throwable = SocketIoException("Acknowledgement timed out")
-                repeat(options.maxRetries + 1) {
-                    val waiter = CompletableDeferred<List<SocketValue>>()
-                    val written = CompletableDeferred<Unit>()
-                    val id = lock.withLock {
-                        val value = nextAckId++
-                        ackWaiters[value] = AckWaiter(waiter, written)
-                        value
-                    }
-                    try {
-                        sendOrBuffer(SocketPacket(PacketType.EVENT, namespace, id, eventData(name, args)), written)
-                        written.await()
-                        return@withLock withTimeout(options.attemptTimeout.inWholeMilliseconds.coerceAtLeast(1)) {
-                            waiter.await()
-                        }
-                    } catch (cancelled: CancellationException) {
-                        lastError = cancelled
-                        if (cancelled !is kotlinx.coroutines.TimeoutCancellationException) throw cancelled
-                    } catch (error: TerminalAckException) {
-                        throw error
-                    } catch (error: Throwable) {
-                        lastError = error
-                    } finally {
-                        lock.withLock {
-                            ackWaiters.remove(id)
-                            outgoing.removeAll { it.packet.id == id && it.packet.type == PacketType.EVENT }
-                        }
+            // Like socket.io-client, only retried ACK emits are queued behind each other.
+            if (options.maxRetries > 0) ackOrder.withLock { ackAttempts(name, args, options) }
+            else ackAttempts(name, args, options)
+        }
+    }
+
+    private suspend fun ackAttempts(name: String, args: List<SocketValue>, options: AckOptions): List<SocketValue> {
+        var lastError: Throwable = AckTimeoutException("No acknowledgement for \"$name\"")
+        repeat(options.maxRetries + 1) {
+            // Stop once the total timeout cancelled this call, before writing another attempt.
+            currentCoroutineContext().ensureActive()
+            val waiter = CompletableDeferred<List<SocketValue>>()
+            val written = CompletableDeferred<Unit>()
+            val id = lock.withLock {
+                val value = nextAckId
+                nextAckId = if (nextAckId == Int.MAX_VALUE) 0 else nextAckId + 1
+                ackWaiters[value] = AckWaiter(waiter, written)
+                value
+            }
+            try {
+                sendOrBuffer(SocketPacket(PacketType.EVENT, namespace, id, eventData(name, args)), written)
+                written.await()
+                val reply = withTimeoutOrNull(options.attemptTimeout.inWholeMilliseconds.coerceAtLeast(1)) {
+                    waiter.await()
+                }
+                if (reply != null) return reply
+                lastError = AckTimeoutException(
+                    "No acknowledgement for \"$name\" within ${options.attemptTimeout}",
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: TerminalAckException) {
+                throw error
+            } catch (error: Throwable) {
+                lastError = error
+            } finally {
+                withContext(NonCancellable) {
+                    lock.withLock {
+                        ackWaiters.remove(id)
+                        outgoing.removeAll { it.packet.id == id && it.packet.type == PacketType.EVENT }
                     }
                 }
-                throw lastError
             }
         }
+        throw lastError
     }
 
     private suspend fun sendOrBuffer(
         packet: SocketPacket,
         written: CompletableDeferred<Unit>? = null,
-    ): EmitResult = lock.withLock {
-        if (mutableState.value is SocketState.Connected && client.available && !drainingIncoming) {
-            try {
-                notifyOutgoing(packet)
-                client.send(packet)
-                written?.complete(Unit)
-                return@withLock EmitResult.AcceptedForWrite
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: EngineWriteException) {
-                if (written == null) throw (error.cause ?: error)
-                // The Engine reader may not have published the transport failure yet. Keep this
-                // attempt queued so its timeout starts only after a reconnect writes it.
+    ): EmitResult = sendOrder.withLock {
+        val direct = lock.withLock {
+            if (mutableState.value is SocketState.Connected && client.available && !drainingIncoming) true
+            else {
+                bufferLocked(OutgoingPacket(packet, written))
+                false
             }
         }
+        if (!direct) return@withLock EmitResult.BufferedUntilConnected
+        try {
+            notifyOutgoing(packet)
+            client.send(packet)
+            written?.complete(Unit)
+            EmitResult.AcceptedForWrite
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: EngineWriteException) {
+            // The transport failed under this write; send it again after reconnecting.
+            lock.withLock { bufferLocked(OutgoingPacket(packet, written)) }
+            EmitResult.BufferedUntilConnected
+        }
+    }
+
+    /** Must be called while holding [lock]. */
+    private fun bufferLocked(packet: OutgoingPacket) {
         if (outgoing.size >= options.maxBufferedEvents) throw BufferFullException(namespace)
-        outgoing.addLast(OutgoingPacket(packet, written))
-        EmitResult.BufferedUntilConnected
+        outgoing.addLast(packet)
     }
 
     internal suspend fun receive(packet: SocketPacket, engineGeneration: Long) {
@@ -447,13 +612,13 @@ internal class SocketImpl(
         val fields = (packet.data as? SocketValue.Object)?.values ?: emptyMap()
         val id = fields["sid"].asString()
         if (id == null) {
-            failNamespaceConnect(ConnectionRejectedException("Invalid namespace connection response: missing sid", packet.data))
+            failNamespace(ConnectionRejectedException("Invalid namespace connection response: missing sid", packet.data))
             return
         }
         val newPid = fields["pid"].asString()
-        val recovered = recoveryPid != null && recoveryPid == newPid
-        val (connection, replay) = lock.withLock {
-            if (!desired) return
+        val accepted = lock.withLock {
+            if (!desired) return@withLock null
+            val recovered = recoveryPid != null && recoveryPid == newPid
             if (!recovered) recoveryOffset = null
             recoveryPid = newPid
             connectionGeneration++
@@ -464,12 +629,15 @@ internal class SocketImpl(
             drainingIncoming = true
             result to pendingEvents
         }
-        replay.forEach { (event, generation) -> receiveEvent(event, generation) }
-        lock.withLock {
-            if (!desired || (mutableState.value as? SocketState.Connected)?.connection != connection) return
-            drainingIncoming = false
-            flushOutgoingLocked()
+        if (accepted == null) {
+            // connect() gave up (timeout, disconnect, or failure) but the server accepted the
+            // namespace: close it so the server does not keep an orphaned socket.
+            runCatching { client.send(SocketPacket(PacketType.DISCONNECT, namespace)) }
+            return
         }
+        val (connection, replay) = accepted
+        replay.forEach { (event, generation) -> receiveEvent(event, generation) }
+        if (!flushOutgoing(connection)) return
         lock.withLock { pendingConnect?.takeUnless { it.isCompleted }?.complete(connection) }
         notifyLifecycle(LifecycleEvent.Connected(connection))
     }
@@ -481,10 +649,10 @@ internal class SocketImpl(
             message,
             (packet.data as? SocketValue.Object)?.values?.get("data"),
         )
-        failNamespaceConnect(error)
+        failNamespace(error)
     }
 
-    private suspend fun failNamespaceConnect(error: ConnectionRejectedException) {
+    private suspend fun failNamespace(error: Throwable) {
         lock.withLock {
             desired = false
             sentConnectGeneration = -1
@@ -500,26 +668,26 @@ internal class SocketImpl(
 
     private suspend fun receiveEvent(packet: SocketPacket, engineGeneration: Long) {
         if (mutableState.value !is SocketState.Connected) {
-            lock.withLock {
+            val overflow = lock.withLock {
                 if (!desired) return
-                if (incomingBeforeConnect.size >= options.maxBufferedEvents) {
-                    throw SocketIoException("Incoming event buffer is full for $namespace")
-                }
+                if (incomingBeforeConnect.size >= options.maxBufferedEvents) return@withLock true
                 incomingBeforeConnect.addLast(packet to engineGeneration)
+                false
             }
+            // Fail only this namespace; other namespaces keep the shared transport.
+            if (overflow) failNamespace(SocketIoException("Incoming event buffer is full for $namespace"))
             return
         }
         val data = (packet.data as? SocketValue.Array)?.values ?: return
         val name = data.firstOrNull().asString() ?: return
-        var arguments = data.drop(1)
-        // The recovery adapter appends offsets only to events without ACK IDs.
-        // ACK callbacks cannot be persisted and replayed by the server.
-        if (recoveryPid != null && packet.id == null && arguments.isNotEmpty()) {
-            val offset = arguments.last().asString()
-            if (offset != null) {
-                recoveryOffset = offset
-                arguments = arguments.dropLast(1)
-            }
+        val arguments = data.drop(1)
+        // With connection state recovery the server appends an offset to events without ACK IDs.
+        // Like socket.io-client, remember a trailing string but leave it in the arguments: volatile
+        // events and adapters without recovery support send no offset, so it may be user data.
+        if (recoveryPid != null && packet.id == null) {
+            val offset = ((arguments.lastOrNull() as? SocketValue.Json)?.value as? JsonPrimitive)
+                ?.takeIf { it.isString }?.content
+            if (offset != null) recoveryOffset = offset
         }
         val ack = packet.id?.let { id ->
             val namespaceGeneration = connectionGeneration
@@ -533,27 +701,50 @@ internal class SocketImpl(
                     ) {
                         return AckReplyResult.ConnectionEnded
                     }
-                    client.send(SocketPacket(PacketType.ACK, namespace, id, SocketValue.Array(args)))
+                    try {
+                        client.send(SocketPacket(PacketType.ACK, namespace, id, SocketValue.Array(args)))
+                    } catch (_: EngineWriteException) {
+                        return AckReplyResult.ConnectionEnded
+                    }
                     replied = true
                     AckReplyResult.AcceptedForWrite
                 }
             }
         }
         val event = IncomingEvent(name, arguments, ack)
-        listeners.value.filter { it.name == null || it.name == name }.forEach { runCatching { it.callback(event) } }
+        listeners.value.filter { it.name == null || it.name == name }.forEach {
+            runCatching { it.callback(event) }.onFailure(client::reportListenerError)
+        }
     }
 
-    /** Must be called while holding [lock], before connect waiters or listeners are released. */
-    private suspend fun flushOutgoingLocked() {
-        while (mutableState.value is SocketState.Connected && outgoing.isNotEmpty()) {
-            val outgoingPacket = outgoing.removeFirst()
-            try {
-                notifyOutgoing(outgoingPacket.packet)
-                client.send(outgoingPacket.packet)
-                outgoingPacket.written?.complete(Unit)
-            } catch (error: Throwable) {
-                outgoing.addFirst(outgoingPacket)
-                throw error
+    /**
+     * Writes events buffered while disconnected, before connect waiters are released. Returns
+     * false when the connection ended or a write failed; a reconnect flushes the rest.
+     */
+    private suspend fun flushOutgoing(connection: Connection): Boolean {
+        sendOrder.withLock {
+            while (true) {
+                val next = lock.withLock {
+                    if (!desired || (mutableState.value as? SocketState.Connected)?.connection != connection) {
+                        return false
+                    }
+                    if (outgoing.isEmpty()) {
+                        drainingIncoming = false
+                        return true
+                    }
+                    outgoing.removeFirst()
+                }
+                try {
+                    notifyOutgoing(next.packet)
+                    client.send(next.packet)
+                    next.written?.complete(Unit)
+                } catch (cancelled: CancellationException) {
+                    withContext(NonCancellable) { lock.withLock { outgoing.addFirst(next) } }
+                    throw cancelled
+                } catch (_: EngineWriteException) {
+                    lock.withLock { outgoing.addFirst(next) }
+                    return false
+                }
             }
         }
     }
@@ -563,7 +754,9 @@ internal class SocketImpl(
         val data = (packet.data as? SocketValue.Array)?.values ?: return
         val name = data.firstOrNull().asString() ?: return
         val event = OutgoingEvent(name, data.drop(1))
-        outgoingListeners.value.forEach { runCatching { it(event) } }
+        outgoingListeners.value.forEach { listener ->
+            runCatching { listener(event) }.onFailure(client::reportListenerError)
+        }
     }
 
     /** Must be called while holding [lock]. */
@@ -605,6 +798,7 @@ internal class SocketImpl(
 
     internal suspend fun reconnectFailed(error: Throwable) {
         lock.withLock {
+            if (!desired) return
             desired = false
             drainingIncoming = false
             incomingBeforeConnect.clear()
@@ -629,7 +823,9 @@ internal class SocketImpl(
     }
 
     private fun notifyLifecycle(event: LifecycleEvent) {
-        lifecycleListeners.value.forEach { runCatching { it(event) } }
+        lifecycleListeners.value.forEach { listener ->
+            runCatching { listener(event) }.onFailure(client::reportListenerError)
+        }
     }
 }
 

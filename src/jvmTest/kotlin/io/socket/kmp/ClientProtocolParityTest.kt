@@ -93,7 +93,8 @@ class ClientProtocolParityTest {
                 }
                 socket.on("replySeen") { replySeen.complete(it.args) }
                 socket.emit("requestServerAck")
-                assertEquals(listOf(SocketValue.Json(JsonPrimitive("answer"))), replySeen.await())
+                // The interop server enables connection state recovery, which appends an offset.
+                assertEquals(SocketValue.Json(JsonPrimitive("answer")), replySeen.await().first())
             }
         } finally {
             client.close()

@@ -7,7 +7,9 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
+import kotlin.math.floor
 
 /** Socket.IO protocol revision 5 packet types. Their wire values are their ordinals. */
 internal enum class PacketType {
@@ -205,39 +207,44 @@ internal object SocketIoCodec {
             is SocketValue.Json -> value
         }
 
+    /** Rejects placeholders that point outside the announced attachments, as socket.io-parser does. */
     private fun checkPlaceholders(value: SocketValue, count: Int) {
-        val seen = BooleanArray(count)
-        fun visit(node: SocketValue) {
-            when (node) {
-                is SocketValue.Array -> node.values.forEach(::visit)
-                is SocketValue.Object -> {
-                    val marker = (node.values["_placeholder"] as? SocketValue.Json)?.value as? JsonPrimitive
-                    if (marker != null && !marker.isString && marker.booleanOrNull == true) {
-                        val number = (node.values["num"] as? SocketValue.Json)?.value as? JsonPrimitive
-                        val index = number?.takeUnless { it.isString }?.intOrNull
-                        require(index != null && index in 0 until count) { "Illegal binary placeholder" }
-                        seen[index] = true
-                    } else node.values.values.forEach(::visit)
-                }
-                else -> Unit
+        when (value) {
+            is SocketValue.Array -> value.values.forEach { checkPlaceholders(it, count) }
+            is SocketValue.Object -> {
+                if (value.isPlaceholder()) {
+                    val index = value.placeholderIndex()
+                    require(index != null && index in 0 until count) { "Illegal binary placeholder" }
+                } else value.values.values.forEach { checkPlaceholders(it, count) }
             }
+            else -> Unit
         }
-        visit(value)
-        require(seen.all { it }) { "Missing binary placeholder" }
     }
 
     private fun reconstruct(value: SocketValue, attachments: List<ByteArray>): SocketValue = when (value) {
         is SocketValue.Array -> SocketValue.Array(value.values.map { reconstruct(it, attachments) })
         is SocketValue.Object -> {
-            val marker = (value.values["_placeholder"] as? SocketValue.Json)?.value as? JsonPrimitive
-            if (marker != null && !marker.isString && marker.booleanOrNull == true) {
-                val number = (value.values["num"] as? SocketValue.Json)?.value as? JsonPrimitive
-                val index = number?.takeUnless { it.isString }?.intOrNull
+            if (value.isPlaceholder()) {
+                val index = value.placeholderIndex()
                 require(index != null && index in attachments.indices) { "Illegal binary placeholder" }
                 SocketValue.Binary(attachments[index])
             } else SocketValue.Object(value.values.mapValues { reconstruct(it.value, attachments) })
         }
         else -> value
+    }
+
+    private fun SocketValue.Object.isPlaceholder(): Boolean {
+        val marker = (values["_placeholder"] as? SocketValue.Json)?.value as? JsonPrimitive
+        return marker != null && !marker.isString && marker.booleanOrNull == true
+    }
+
+    /** Accepts any JSON number with an integral value (`0` or `0.0`), like JavaScript's `typeof num === "number"`. */
+    private fun SocketValue.Object.placeholderIndex(): Int? {
+        val number = ((values["num"] as? SocketValue.Json)?.value as? JsonPrimitive)?.takeUnless { it.isString }
+            ?: return null
+        number.intOrNull?.let { return it }
+        val double = number.doubleOrNull ?: return null
+        return if (double >= 0 && double <= Int.MAX_VALUE && double == floor(double)) double.toInt() else null
     }
 
     private fun validate(type: PacketType, data: SocketValue?) {

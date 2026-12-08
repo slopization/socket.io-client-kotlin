@@ -117,5 +117,24 @@ class SocketIoCodecTest {
         assertEquals(packet, decoder.add(frames.last()))
     }
 
+    @Test
+    fun placeholdersAcceptIntegralNumbersAndUnreferencedAttachmentsLikeSocketIoParser() {
+        // socket.io-parser checks `typeof num === "number"` and does not require every attachment to be referenced.
+        val decoder = SocketIoCodec.Decoder()
+        assertNull(decoder.add(EnginePayload.Text("52-[\"file\",{\"_placeholder\":true,\"num\":0.0}]")))
+        assertNull(decoder.add(EnginePayload.Binary(byteArrayOf(1))))
+        val packet = decoder.add(EnginePayload.Binary(byteArrayOf(2)))
+        assertEquals(
+            SocketPacket(
+                PacketType.EVENT,
+                data = SocketValue.Array(listOf(SocketValue.Json(JsonPrimitive("file")), SocketValue.Binary(byteArrayOf(1)))),
+            ),
+            packet,
+        )
+        assertFailsWith<IllegalArgumentException> {
+            SocketIoCodec.Decoder().add(EnginePayload.Text("51-[\"file\",{\"_placeholder\":true,\"num\":0.5}]"))
+        }
+    }
+
     private fun EnginePayload.text(): String = assertIs<EnginePayload.Text>(this).text
 }

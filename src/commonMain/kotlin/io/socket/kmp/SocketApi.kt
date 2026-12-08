@@ -47,6 +47,11 @@ public data class ClientOptions(
     val rememberUpgrade: Boolean = false,
     /** Socket.IO packet codec. A new decoder is created for each Engine.IO connection. */
     val parser: SocketIoParser = DefaultSocketIoParser,
+    /**
+     * Receives exceptions thrown by event, outgoing, and lifecycle listeners. A failing listener
+     * never affects other listeners or the connection; without this hook its exception is dropped.
+     */
+    val onListenerError: ((Throwable) -> Unit)? = null,
 ) {
     init {
         require(maxBinaryAttachments > 0) { "maxBinaryAttachments must be positive" }
@@ -137,6 +142,11 @@ public interface Socket {
     public fun onAny(listener: (IncomingEvent) -> Unit): Subscription
     public fun onAnyOutgoing(listener: (OutgoingEvent) -> Unit): Subscription
     public fun onLifecycle(listener: (LifecycleEvent) -> Unit): Subscription
+    /**
+     * A Flow of incoming [name] events. Events are buffered up to [bufferCapacity] for a slow
+     * collector; if the buffer overflows, the flow fails with [SocketIoException] instead of
+     * silently dropping events.
+     */
     public fun events(name: String, bufferCapacity: Int = 64): Flow<IncomingEvent>
     public suspend fun emit(name: String, args: List<SocketValue> = emptyList()): EmitResult
     public suspend fun emitVolatile(name: String, args: List<SocketValue> = emptyList()): VolatileResult
@@ -148,6 +158,8 @@ public interface Socket {
 }
 
 public open class SocketIoException(message: String, cause: Throwable? = null) : Exception(message, cause)
+/** Every attempt of [Socket.emitWithAck] ended without an acknowledgement. */
+public class AckTimeoutException(message: String) : SocketIoException(message)
 public class BufferFullException(namespace: String) : SocketIoException("Outgoing event buffer is full for $namespace")
 public class ConnectionRejectedException(
     message: String,

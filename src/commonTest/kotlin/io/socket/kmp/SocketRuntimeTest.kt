@@ -1,5 +1,6 @@
 package io.socket.kmp
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -10,8 +11,10 @@ import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.put
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
@@ -89,11 +92,13 @@ class SocketRuntimeTest {
 
         val connecting = async { socket.connect() }
         runCurrent()
-        assertEquals(SocketState.Reconnecting(1), socket.state.value)
-        assertEquals(1, assertIs<LifecycleEvent.ReconnectAttempt>(lifecycle.single()).attempt)
+        // socket.io-client emits reconnect_attempt when the attempt starts, after the delay.
+        assertEquals(SocketState.Connecting, socket.state.value)
+        assertTrue(lifecycle.isEmpty())
 
         advanceTimeBy(10)
         runCurrent()
+        assertEquals(1, assertIs<LifecycleEvent.ReconnectAttempt>(lifecycle.first()).attempt)
         assertEquals("0{}", engine.nextText())
         engine.receive("0{\"sid\":\"reconnected\"}")
         runCurrent()
@@ -234,7 +239,8 @@ class SocketRuntimeTest {
         second.receive("0{\"sid\":\"id-2\",\"pid\":\"private-id\"}")
         runCurrent()
         assertTrue((socket.state.value as SocketState.Connected).connection.recovered)
-        assertEquals(listOf(SocketValue.Json(JsonPrimitive(42))), missed.single().args)
+        // As in socket.io-client, the offset is recorded but left in the arguments.
+        assertEquals(listOf(SocketValue.Json(JsonPrimitive(42)), text("offset-8")), missed.single().args)
         client.close()
     }
 
@@ -261,7 +267,7 @@ class SocketRuntimeTest {
 
         connecting.await()
         assertNull(outboundObservedDuringReplay)
-        assertEquals(listOf(SocketValue.Json(JsonPrimitive(42))), received.single().args)
+        assertEquals(listOf(SocketValue.Json(JsonPrimitive(42)), text("offset-1")), received.single().args)
         assertEquals("2[\"queued\"]", engine.nextText())
         client.close()
     }
@@ -581,6 +587,323 @@ class SocketRuntimeTest {
         assertEquals(SocketState.Disconnected, socket.state.value)
         assertFalse(engine.writable)
         client.close()
+    }
+
+    @Test
+    fun recoveryNeverRemovesTrailingStringArguments() = runTest {
+        // Volatile server emits and adapters without recovery support append no offset.
+        val engine = FakeEngine()
+        val client = SocketIoClientImpl("https://example.test", backgroundScope, ClientOptions(), null) { _, _ -> engine }
+        val socket = client.socket()
+        val received = mutableListOf<IncomingEvent>()
+        socket.on("chat") { received += it }
+        val connecting = async { socket.connect() }
+        runCurrent()
+        engine.nextText()
+        engine.receive("0{\"sid\":\"id\",\"pid\":\"private-id\"}")
+        runCurrent()
+        connecting.await()
+
+        engine.receive("2[\"chat\",\"hello\"]")
+        engine.receive("2[\"chat\",\"world\",7]")
+        runCurrent()
+        assertEquals(listOf(listOf(text("hello")), listOf(text("world"), SocketValue.Json(JsonPrimitive(7)))), received.map { it.args })
+        client.close()
+    }
+
+    @Test
+    fun ackRetriesStopAtTotalTimeout() = runTest {
+        val engine = FakeEngine()
+        val client = SocketIoClientImpl("https://example.test", backgroundScope, ClientOptions(), null) { _, _ -> engine }
+        val socket = connected(client, engine)
+
+        val reply = async {
+            runCatching {
+                socket.emitWithAck(
+                    "ask",
+                    options = AckOptions(attemptTimeout = 100.milliseconds, totalTimeout = 150.milliseconds, maxRetries = 5),
+                )
+            }
+        }
+        runCurrent()
+        assertEquals("20[\"ask\"]", engine.nextText())
+        advanceTimeBy(101)
+        runCurrent()
+        assertEquals("21[\"ask\"]", engine.nextText())
+        advanceTimeBy(1_000)
+        runCurrent()
+
+        assertIs<kotlinx.coroutines.TimeoutCancellationException>(reply.await().exceptionOrNull())
+        assertNull(engine.tryNextText(), "no attempt may be written after the total timeout")
+        client.close()
+    }
+
+    @Test
+    fun exhaustedAckAttemptsThrowAckTimeoutException() = runTest {
+        val engine = FakeEngine()
+        val client = SocketIoClientImpl("https://example.test", backgroundScope, ClientOptions(), null) { _, _ -> engine }
+        val socket = connected(client, engine)
+        val reply = async {
+            runCatching {
+                socket.emitWithAck("ask", options = AckOptions(attemptTimeout = 100.milliseconds, totalTimeout = 1_000.milliseconds))
+            }
+        }
+        runCurrent()
+        advanceTimeBy(101)
+        runCurrent()
+        assertIs<AckTimeoutException>(reply.await().exceptionOrNull())
+        client.close()
+    }
+
+    @Test
+    fun ackEmitsWithoutRetriesDoNotWaitForEachOther() = runTest {
+        val engine = FakeEngine()
+        val client = SocketIoClientImpl("https://example.test", backgroundScope, ClientOptions(), null) { _, _ -> engine }
+        val socket = connected(client, engine)
+
+        val slow = async { runCatching { socket.emitWithAck("slow") } }
+        val fast = async { socket.emitWithAck("fast") }
+        runCurrent()
+        assertEquals("20[\"slow\"]", engine.nextText())
+        assertEquals("21[\"fast\"]", engine.nextText())
+        engine.receive("31[\"done\"]")
+        runCurrent()
+        assertEquals(listOf(text("done")), fast.await())
+        assertTrue(slow.isActive)
+        client.close()
+        runCurrent()
+    }
+
+    @Test
+    fun closeDoesNotWaitForAHangingConnectionAttempt() = runTest {
+        val client = SocketIoClientImpl("https://example.test", backgroundScope, ClientOptions(), null) { _, _ ->
+            kotlinx.coroutines.awaitCancellation()
+        }
+        val socket = client.socket()
+        val connecting = async { runCatching { socket.connect() } }
+        runCurrent()
+
+        val closing = async { client.close() }
+        runCurrent()
+        assertTrue(closing.isCompleted, "close() must cancel the connection attempt instead of waiting for it")
+        assertIs<SocketIoException>(connecting.await().exceptionOrNull())
+        assertEquals(SocketState.Closed, socket.state.value)
+    }
+
+    @Test
+    fun connectOnClosedClientFailsImmediately() = runTest {
+        val client = SocketIoClientImpl("https://example.test", backgroundScope, ClientOptions(), null) { _, _ -> FakeEngine() }
+        client.close()
+        val connecting = async { runCatching { client.socket("/late").connect() } }
+        runCurrent()
+        assertTrue(connecting.isCompleted)
+        assertIs<SocketIoException>(connecting.await().exceptionOrNull())
+    }
+
+    @Test
+    fun lateConnectAfterTimeoutIsDisconnected() = runTest {
+        val engine = FakeEngine()
+        val client = SocketIoClientImpl(
+            "https://example.test", backgroundScope, ClientOptions(connectTimeout = 100.milliseconds), null,
+        ) { _, _ -> engine }
+        val root = connected(client, engine)
+        val slow = client.socket("/slow")
+        val connecting = async { runCatching { slow.connect() } }
+        runCurrent()
+        assertEquals("0/slow,{}", engine.nextText())
+        advanceTimeBy(101)
+        runCurrent()
+        assertIs<kotlinx.coroutines.TimeoutCancellationException>(connecting.await().exceptionOrNull())
+
+        engine.receive("0/slow,{\"sid\":\"orphan\"}")
+        runCurrent()
+        assertEquals("1/slow,", engine.nextText())
+        assertIs<SocketState.Failed>(slow.state.value)
+        assertIs<SocketState.Connected>(root.state.value)
+        client.close()
+    }
+
+    @Test
+    fun incomingBufferOverflowFailsOnlyThatNamespace() = runTest {
+        val engine = FakeEngine()
+        val client = SocketIoClientImpl("https://example.test", backgroundScope, ClientOptions(), null) { _, _ -> engine }
+        val root = connected(client, engine)
+        val small = client.socket("/small", NamespaceOptions(maxBufferedEvents = 1))
+        val connecting = async { runCatching { small.connect() } }
+        runCurrent()
+        assertEquals("0/small,{}", engine.nextText())
+
+        engine.receive("2/small,[\"one\"]")
+        engine.receive("2/small,[\"two\"]")
+        runCurrent()
+
+        assertIs<SocketIoException>(connecting.await().exceptionOrNull())
+        assertIs<SocketState.Failed>(small.state.value)
+        assertIs<SocketState.Connected>(root.state.value)
+        assertTrue(engine.writable)
+        assertEquals(EmitResult.AcceptedForWrite, root.emit("still-open"))
+        assertEquals("2[\"still-open\"]", engine.nextText())
+        client.close()
+    }
+
+    @Test
+    fun failingAuthFailsConnectImmediately() = runTest {
+        val engine = FakeEngine()
+        val client = SocketIoClientImpl("https://example.test", backgroundScope, ClientOptions(), null) { _, _ -> engine }
+        val socket = client.socket("/auth", NamespaceOptions(auth = { error("no token") }))
+        val connecting = async { runCatching { socket.connect() } }
+        runCurrent()
+        assertTrue(connecting.isCompleted)
+        assertIs<SocketIoException>(connecting.await().exceptionOrNull())
+        assertIs<SocketState.Failed>(socket.state.value)
+        client.close()
+    }
+
+    @Test
+    fun reconnectStillConnectsOtherNamespacesWhenOneAuthFails() = runTest {
+        val first = FakeEngine()
+        val second = FakeEngine()
+        val engines = Channel<FakeEngine>(Channel.UNLIMITED)
+        engines.send(first)
+        engines.send(second)
+        val client = SocketIoClientImpl(
+            "https://example.test", backgroundScope,
+            ClientOptions(reconnection = ReconnectionPolicy(initialDelay = 1.milliseconds, maxDelay = 1.milliseconds, jitter = 0.0)),
+            null,
+        ) { _, _ -> engines.receive() }
+        var authCalls = 0
+        val flaky = client.socket("/a", NamespaceOptions(auth = {
+            if (++authCalls > 1) error("token expired")
+            kotlinx.serialization.json.JsonObject(emptyMap())
+        }))
+        val healthy = client.socket("/b")
+        val connectingA = async { flaky.connect() }
+        runCurrent()
+        assertEquals("0/a,{}", first.nextText())
+        first.receive("0/a,{\"sid\":\"a\"}")
+        runCurrent()
+        connectingA.await()
+        val connectingB = async { healthy.connect() }
+        runCurrent()
+        assertEquals("0/b,{}", first.nextText())
+        first.receive("0/b,{\"sid\":\"b\"}")
+        runCurrent()
+        connectingB.await()
+
+        first.close()
+        runCurrent()
+        advanceTimeBy(2)
+        runCurrent()
+        assertEquals("0/b,{}", second.nextText())
+        assertIs<SocketState.Failed>(flaky.state.value)
+        client.close()
+    }
+
+    @Test
+    fun authCallbackMayUseTheSocketAndOverridesRecoveryFields() = runTest {
+        val engine = FakeEngine()
+        val client = SocketIoClientImpl("https://example.test", backgroundScope, ClientOptions(), null) { _, _ -> engine }
+        lateinit var socket: Socket
+        socket = client.socket("/", NamespaceOptions(auth = {
+            socket.emit("from-auth")
+            kotlinx.serialization.json.buildJsonObject { put("token", JsonPrimitive("t")) }
+        }))
+        val connecting = async { socket.connect() }
+        runCurrent()
+        assertEquals("0{\"token\":\"t\"}", engine.nextText())
+        engine.receive("0{\"sid\":\"id\"}")
+        runCurrent()
+        connecting.await()
+        assertEquals("2[\"from-auth\"]", engine.nextText())
+        client.close()
+    }
+
+    @Test
+    fun ordinaryEmitIsBufferedWhenTheTransportFailsUnderIt() = runTest {
+        val first = FakeEngine()
+        val second = FakeEngine()
+        val engines = Channel<FakeEngine>(Channel.UNLIMITED)
+        engines.send(first)
+        engines.send(second)
+        val client = SocketIoClientImpl(
+            "https://example.test", backgroundScope,
+            ClientOptions(reconnection = ReconnectionPolicy(initialDelay = 1.milliseconds, maxDelay = 1.milliseconds, jitter = 0.0)),
+            null,
+        ) { _, _ -> engines.receive() }
+        val socket = connected(client, first)
+
+        first.failNextWrite()
+        assertEquals(EmitResult.BufferedUntilConnected, socket.emit("kept"))
+        first.reportWritable(true)
+        assertEquals(VolatileResult.Dropped, run {
+            first.failNextWrite()
+            socket.emitVolatile("lost")
+        })
+        runCurrent()
+        advanceTimeBy(2)
+        runCurrent()
+        assertEquals("0{}", second.nextText())
+        second.receive("0{\"sid\":\"second\"}")
+        runCurrent()
+        assertEquals("2[\"kept\"]", second.nextText())
+        assertNull(second.tryNextText())
+        client.close()
+    }
+
+    @Test
+    fun eventsFlowFailsInsteadOfDroppingOnOverflow() = runTest {
+        val engine = FakeEngine()
+        val client = SocketIoClientImpl("https://example.test", backgroundScope, ClientOptions(), null) { _, _ -> engine }
+        val socket = connected(client, engine)
+        val flow = socket.events("tick", bufferCapacity = 1)
+        val gate = CompletableDeferred<Unit>()
+        val collected = async {
+            runCatching { flow.collect { gate.await() } }
+        }
+        runCurrent()
+        repeat(4) { engine.receive("2[\"tick\"]") }
+        runCurrent()
+        gate.complete(Unit)
+        assertIs<SocketIoException>(collected.await().exceptionOrNull())
+        assertFailsWith<IllegalArgumentException> { socket.events("tick", bufferCapacity = 0) }
+        client.close()
+    }
+
+    @Test
+    fun listenerErrorsAreReportedAndIsolated() = runTest {
+        val engine = FakeEngine()
+        val errors = mutableListOf<Throwable>()
+        val client = SocketIoClientImpl(
+            "https://example.test", backgroundScope, ClientOptions(onListenerError = { errors += it }), null,
+        ) { _, _ -> engine }
+        val socket = connected(client, engine)
+        val seen = mutableListOf<String>()
+        socket.on("boom") { error("listener bug") }
+        socket.on("boom") { seen += it.name }
+        engine.receive("2[\"boom\"]")
+        runCurrent()
+        assertEquals(listOf("boom"), seen)
+        assertEquals("listener bug", errors.single().message)
+        client.close()
+    }
+
+    @Test
+    fun endpointPathIsRejectedInsteadOfIgnored() {
+        assertFailsWith<IllegalArgumentException> {
+            SocketIoClientImpl("https://example.test/chat", kotlinx.coroutines.GlobalScope, ClientOptions(), null) { _, _ -> FakeEngine() }
+        }
+        SocketIoClientImpl("https://example.test/", kotlinx.coroutines.GlobalScope, ClientOptions(), null) { _, _ -> FakeEngine() }
+    }
+
+    private suspend fun kotlinx.coroutines.test.TestScope.connected(client: SocketIoClientImpl, engine: FakeEngine): Socket {
+        val socket = client.socket()
+        val connecting = async { socket.connect() }
+        runCurrent()
+        assertEquals("0{}", engine.nextText())
+        engine.receive("0{\"sid\":\"id\"}")
+        runCurrent()
+        connecting.await()
+        return socket
     }
 }
 

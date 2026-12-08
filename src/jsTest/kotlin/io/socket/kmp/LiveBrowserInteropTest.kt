@@ -39,7 +39,8 @@ class LiveBrowserInteropTest {
                 val connection = withTimeout(20_000) { socket.connect() }
                 assertFalse(connection.recovered)
                 assertIs<SocketState.Connected>(socket.state.value)
-                assertEquals(listOf(value("hello from JavaScript")), withTimeout(10_000) { welcome.await() }.args)
+                // The interop server enables connection state recovery, which appends an offset.
+                assertEquals(value("hello from JavaScript"), withTimeout(10_000) { welcome.await() }.args.first())
                 assertEquals(listOf(value("한글 🧪")), socket.emitWithAck("echo", listOf(value("한글 🧪"))))
                 assertEquals(listOf(SocketValue.Json(JsonPrimitive(false))), socket.emitWithAck("echo", listOf(SocketValue.Json(JsonPrimitive(false)))))
                 val bytes = SocketValue.Binary(byteArrayOf(0, 1, 2, 127, -1))
@@ -100,7 +101,7 @@ class LiveBrowserInteropTest {
             val ack = requireNotNull(incoming.ack)
             assertEquals(AckReplyResult.AcceptedForWrite, ack.reply(listOf(value("browser-reply"))))
             assertEquals(AckReplyResult.AlreadyReplied, ack.reply())
-            assertEquals(listOf(value("browser-reply")), withTimeout(10_000) { replySeen.await() }.args)
+            assertEquals(value("browser-reply"), withTimeout(10_000) { replySeen.await() }.args.first())
 
             val denied = client.socket("/denied")
             val failure = runCatching { denied.connect() }.exceptionOrNull()

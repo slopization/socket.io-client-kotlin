@@ -41,6 +41,7 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.io.encoding.Base64
+import kotlin.concurrent.Volatile
 import kotlin.random.Random
 
 /** An Engine.IO v4 message, after removing the Engine.IO packet envelope. */
@@ -48,6 +49,15 @@ internal interface EngineConnection {
     val incoming: Flow<EnginePayload>
     val writable: Boolean
     suspend fun send(payload: EnginePayload)
+
+    /**
+     * Writes the payloads of one Socket.IO packet contiguously. Implementations that can suspend
+     * between payloads must keep concurrent callers from interleaving with them.
+     */
+    suspend fun sendAll(payloads: List<EnginePayload>) {
+        for (payload in payloads) send(payload)
+    }
+
     suspend fun close()
 }
 
@@ -131,6 +141,7 @@ private data class EngineOpen(
     val upgrades: List<String>,
     val pingIntervalMillis: Long,
     val pingTimeoutMillis: Long,
+    val maxPayloadBytes: Long,
 )
 
 private fun readOpenFrame(frame: Frame): EngineOpen = when (frame) {
@@ -148,7 +159,9 @@ private fun readOpenPacket(packet: String): EngineOpen {
     val timeout = data["pingTimeout"]?.jsonPrimitive?.content?.toLongOrNull()
         ?: error("Engine.IO OPEN has no pingTimeout")
     require(interval > 0 && timeout > 0) { "Invalid Engine.IO heartbeat limits" }
-    return EngineOpen(sid, upgrades, interval, timeout)
+    // Engine.IO servers before 6.2 omit maxPayload; their default limit is 1 MB.
+    val maxPayload = data["maxPayload"]?.jsonPrimitive?.content?.toLongOrNull()?.takeIf { it > 0 } ?: 1_000_000L
+    return EngineOpen(sid, upgrades, interval, timeout, maxPayload)
 }
 
 private fun engineUrl(
@@ -170,6 +183,10 @@ private fun engineUrl(
     if (cacheBust) parameters["t"] = Random.nextLong().toString(36)
 }.buildString()
 
+private class PendingWrite(val payloads: List<EnginePayload>) {
+    val done = CompletableDeferred<Unit>()
+}
+
 private class EngineSession(
     private val httpClient: HttpClient,
     private val endpoint: String,
@@ -183,13 +200,21 @@ private class EngineSession(
     private val messages = Channel<EnginePayload>(Channel.BUFFERED)
     private val sendMutex = Mutex()
     private val closeMutex = Mutex()
-    private var websocket: DefaultClientWebSocketSession? = initialWebSocket
+    private val queueMutex = Mutex()
+    private val pendingWrites = ArrayDeque<PendingWrite>()
+
+    @Volatile private var websocket: DefaultClientWebSocketSession? = initialWebSocket
     private var pollJob: Job? = null
     private var readerJob: Job? = null
     private var heartbeatJob: Job? = null
-    private var closed = false
-    private var upgrading = false
-    private var upgradeBarrier: CompletableDeferred<Unit>? = null
+    @Volatile private var closed = false
+    @Volatile private var upgrading = false
+
+    /** Completed by the poll loop once it has stopped issuing GET requests for an upgrade. */
+    @Volatile private var pollPaused: CompletableDeferred<Unit>? = null
+
+    /** Completed when an upgrade ends; set after [pollPaused] so readers that see it also see that. */
+    @Volatile private var upgradeBarrier: CompletableDeferred<Unit>? = null
 
     override val incoming: Flow<EnginePayload> = messages.receiveAsFlow()
     override val writable: Boolean get() = !closed && !upgrading && !sendMutex.isLocked
@@ -213,7 +238,16 @@ private class EngineSession(
         resetHeartbeat()
         pollJob = scope.launch {
             try {
-                while (!closed && !upgrading) {
+                while (!closed) {
+                    val barrier = upgradeBarrier
+                    if (barrier != null) {
+                        // Pause between requests so the upgrade can switch transports, then
+                        // resume if the WebSocket probe failed.
+                        pollPaused?.complete(Unit)
+                        barrier.await()
+                        if (websocket != null) return@launch
+                        continue
+                    }
                     val response = httpClient.get(
                         engineUrl(endpoint, options, Transport.Polling, open.sid, cacheBust = true)
                     )
@@ -236,9 +270,11 @@ private class EngineSession(
         scope.launch {
             var probe: DefaultClientWebSocketSession? = null
             val barrier = CompletableDeferred<Unit>()
+            val paused = CompletableDeferred<Unit>()
             val active = sendMutex.withLock {
                 if (closed) false else {
                     upgrading = true
+                    pollPaused = paused
                     upgradeBarrier = barrier
                     true
                 }
@@ -257,16 +293,14 @@ private class EngineSession(
                     }
                     // The server sends NOOP to finish the outstanding poll after PONG probe.
                     // Keep sendMutex free: an Engine.IO heartbeat may need it for PONG.
-                    pollJob?.join()
+                    paused.await()
                     sendMutex.withLock {
                         if (closed) return@withLock
                         candidate.send(Frame.Text("5"))
                         websocket = candidate
                         onWebSocketSucceeded()
                         probe = null
-                        upgrading = false
-                        upgradeBarrier = null
-                        barrier.complete(Unit)
+                        finishUpgradeLocked(barrier)
                         startWebSocket()
                     }
                     true
@@ -275,42 +309,100 @@ private class EngineSession(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Throwable) {
-                // A failed optional upgrade leaves the polling session usable.
-                sendMutex.withLock {
-                    upgrading = false
-                    upgradeBarrier = null
-                    barrier.complete(Unit)
-                }
-                if (!closed && pollJob?.isActive != true && websocket == null) startPolling()
+                // A failed optional upgrade leaves the polling session usable: the poll loop
+                // resumes when the barrier completes.
+                sendMutex.withLock { finishUpgradeLocked(barrier) }
             } finally {
                 withContext(NonCancellable) { probe?.close() }
             }
         }
     }
 
-    override suspend fun send(payload: EnginePayload) {
-        while (true) {
-            val waiting = sendMutex.withLock {
-                check(!closed) { "Engine.IO connection is closed" }
-                upgradeBarrier?.also { return@withLock it }
-                val socket = websocket
-                if (socket != null) {
-                    when (payload) {
-                        is EnginePayload.Text -> socket.send(Frame.Text("4${payload.text}"))
-                        is EnginePayload.Binary -> socket.send(Frame.Binary(true, payload.bytes))
-                    }
-                } else {
-                    val packet = when (payload) {
-                        is EnginePayload.Text -> "4${payload.text}"
-                        is EnginePayload.Binary -> "b${Base64.encode(payload.bytes)}"
-                    }
-                    postPolling(packet)
+    private fun finishUpgradeLocked(barrier: CompletableDeferred<Unit>) {
+        upgrading = false
+        upgradeBarrier = null
+        pollPaused = null
+        barrier.complete(Unit)
+    }
+
+    override suspend fun send(payload: EnginePayload) = sendAll(listOf(payload))
+
+    /**
+     * Queues the payloads and writes every queued payload that fits in one request, as
+     * engine.io-client does. Callers whose payloads were written by another caller return once
+     * that write finishes.
+     */
+    override suspend fun sendAll(payloads: List<EnginePayload>) {
+        if (payloads.isEmpty()) return
+        val write = PendingWrite(payloads)
+        queueMutex.withLock {
+            check(!closed) { "Engine.IO connection is closed" }
+            pendingWrites.addLast(write)
+        }
+        while (!write.done.isCompleted) {
+            val barrier = sendMutex.withLock {
+                if (closed) {
+                    write.done.completeExceptionally(IllegalStateException("Engine.IO connection is closed"))
+                    return@withLock null
                 }
+                upgradeBarrier?.let { return@withLock it }
+                flushPendingLocked()
                 null
             }
-            if (waiting == null) return
-            waiting.await()
+            barrier?.await()
         }
+        write.done.await()
+    }
+
+    /** Must be called while holding [sendMutex]. */
+    private suspend fun flushPendingLocked() {
+        val socket = websocket
+        val batch = queueMutex.withLock { takeBatchLocked(polling = socket == null) }
+        if (batch.isEmpty()) return
+        try {
+            if (socket != null) {
+                for (write in batch) {
+                    for (payload in write.payloads) {
+                        when (payload) {
+                            is EnginePayload.Text -> socket.send(Frame.Text("4${payload.text}"))
+                            is EnginePayload.Binary -> socket.send(Frame.Binary(true, payload.bytes))
+                        }
+                    }
+                }
+            } else {
+                postPolling(
+                    batch.flatMap { it.payloads }.joinToString(ENGINE_PACKET_SEPARATOR.toString(), transform = ::pollingPacket)
+                )
+            }
+            batch.forEach { it.done.complete(Unit) }
+        } catch (cancelled: CancellationException) {
+            val failure = IllegalStateException("Engine.IO write was interrupted", cancelled)
+            batch.forEach { it.done.completeExceptionally(failure) }
+            throw cancelled
+        } catch (failure: Throwable) {
+            batch.forEach { it.done.completeExceptionally(failure) }
+        }
+    }
+
+    /** Must be called while holding [queueMutex]. Keeps a polling request within maxPayload. */
+    private fun takeBatchLocked(polling: Boolean): List<PendingWrite> {
+        val batch = mutableListOf<PendingWrite>()
+        var bytes = 0L
+        while (pendingWrites.isNotEmpty()) {
+            val next = pendingWrites.first()
+            if (polling) {
+                val size = next.payloads.sumOf { pollingPacket(it).encodeToByteArray().size.toLong() + 1 }
+                if (batch.isNotEmpty() && bytes + size > open.maxPayloadBytes) break
+                bytes += size
+            }
+            batch += pendingWrites.removeFirst()
+        }
+        return batch
+    }
+
+    private fun pollingPacket(payload: EnginePayload): String = when (payload) {
+        is EnginePayload.Text -> "4${payload.text}"
+        is EnginePayload.Binary -> "b${Base64.encode(payload.bytes)}"
     }
 
     private suspend fun postPolling(packet: String) {
@@ -416,6 +508,11 @@ private class EngineSession(
             closed = true
             if (cause != null && websocket != null) onWebSocketFailed()
             upgradeBarrier?.complete(Unit)
+            val failure = IllegalStateException("Engine.IO connection is closed", cause)
+            queueMutex.withLock {
+                pendingWrites.forEach { it.done.completeExceptionally(failure) }
+                pendingWrites.clear()
+            }
             messages.close(cause)
             try {
                 websocket?.close()
