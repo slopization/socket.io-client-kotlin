@@ -800,6 +800,82 @@ class SocketRuntimeTest {
     }
 
     @Test
+    fun transportEndingWhileReconnectWritesConnectStartsAnotherReconnect() = runTest {
+        val first = FakeEngine()
+        val dropsAfterConnect = FakeEngine().apply { closeAfterNextWrite() }
+        val third = FakeEngine()
+        val engines = Channel<FakeEngine>(Channel.UNLIMITED)
+        listOf(first, dropsAfterConnect, third).forEach { engines.send(it) }
+        val client = SocketIoClientImpl(
+            "https://example.test", backgroundScope,
+            ClientOptions(reconnection = ReconnectionPolicy(initialDelay = 1.milliseconds, maxDelay = 1.milliseconds, jitter = 0.0)),
+            null,
+        ) { _, _ -> engines.receive() }
+        val socket = connected(client, first)
+
+        first.close()
+        runCurrent()
+        advanceTimeBy(2)
+        runCurrent()
+        // The second transport ends while the reconnect loop is still writing its CONNECT.
+        assertEquals("0{}", dropsAfterConnect.nextText())
+        advanceTimeBy(2)
+        runCurrent()
+
+        assertEquals("0{}", third.nextText())
+        third.receive("0{\"sid\":\"third\"}")
+        runCurrent()
+        assertEquals("third", assertIs<SocketState.Connected>(socket.state.value).connection.id)
+        client.close()
+    }
+
+    @Test
+    fun sharedEngineClosesOnlyWhenTheLastNamespaceDisconnects() = runTest {
+        val engine = FakeEngine()
+        val client = SocketIoClientImpl("https://example.test", backgroundScope, ClientOptions(), null) { _, _ -> engine }
+        val root = connected(client, engine)
+        val chat = client.socket("/chat")
+        val connecting = async { chat.connect() }
+        runCurrent()
+        assertEquals("0/chat,{}", engine.nextText())
+        engine.receive("0/chat,{\"sid\":\"chat\"}")
+        runCurrent()
+        connecting.await()
+
+        chat.disconnect()
+        assertEquals("1/chat,", engine.nextText())
+        assertTrue(engine.writable, "the root namespace still uses the engine")
+        assertEquals(SocketState.Disconnected, chat.state.value)
+
+        root.disconnect()
+        assertEquals("1", engine.nextText())
+        assertFalse(engine.writable)
+        client.close()
+    }
+
+    @Test
+    fun connectErrorCarriesServerMessageAndData() = runTest {
+        val engine = FakeEngine()
+        val client = SocketIoClientImpl("https://example.test", backgroundScope, ClientOptions(), null) { _, _ -> engine }
+        val socket = client.socket("/guarded")
+        val connecting = async { runCatching { socket.connect() } }
+        runCurrent()
+        assertEquals("0/guarded,{}", engine.nextText())
+        engine.receive("4/guarded,{\"message\":\"not allowed\",\"data\":{\"code\":403}}")
+        runCurrent()
+
+        val error = assertIs<ConnectionRejectedException>(connecting.await().exceptionOrNull())
+        assertEquals("not allowed", error.message)
+        assertEquals(
+            SocketValue.Object(mapOf("code" to SocketValue.Json(JsonPrimitive(403)))),
+            error.data,
+        )
+        assertIs<SocketState.Failed>(socket.state.value)
+        assertFalse(engine.writable, "no namespace wants the engine any more")
+        client.close()
+    }
+
+    @Test
     fun authCallbackMayUseTheSocketAndOverridesRecoveryFields() = runTest {
         val engine = FakeEngine()
         val client = SocketIoClientImpl("https://example.test", backgroundScope, ClientOptions(), null) { _, _ -> engine }
@@ -914,6 +990,7 @@ private class FakeEngine : EngineConnection {
     private val sent = Channel<EnginePayload>(Channel.UNLIMITED)
     private var closed = false
     private var failNextWrite = false
+    private var closeAfterNextWrite = false
     private var reportedWritable = true
     override val incoming: Flow<EnginePayload> = received.receiveAsFlow()
     override val writable: Boolean get() = !closed && reportedWritable
@@ -924,12 +1001,19 @@ private class FakeEngine : EngineConnection {
         }
         if (closed) throw SocketIoException("Engine is closed")
         sent.send(payload)
+        if (closeAfterNextWrite) {
+            closeAfterNextWrite = false
+            close()
+            // Let the reader observe the closed transport before this write returns.
+            kotlinx.coroutines.yield()
+        }
     }
     suspend fun nextText(): String = (sent.receive() as EnginePayload.Text).text
     fun tryNextText(): String? = (sent.tryReceive().getOrNull() as? EnginePayload.Text)?.text
     suspend fun receive(packet: String) { received.send(EnginePayload.Text(packet)) }
     suspend fun receive(payload: EnginePayload) { received.send(payload) }
     fun failNextWrite() { failNextWrite = true }
+    fun closeAfterNextWrite() { closeAfterNextWrite = true }
     fun reportWritable(value: Boolean) { reportedWritable = value }
     override suspend fun close() { closed = true; received.close() }
 }
